@@ -1,0 +1,32 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "robson-testkit"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+sqlx = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+serde_json = { workspace = true }
+axum = { workspace = true }
+reqwest = { workspace = true }
+rust_decimal = { workspace = true }
+async-trait = { workspace = true }
+# FakeSpotVenue: request signatures, and its per-connection service.
+hmac = "0.12"
+sha2 = "0.10"
+tower-service = "0.3"
+
+# Local dependencies
+robson-domain = { path = "../robson-domain" }
+robson-eventlog = { path = "../robson-eventlog" }
+robson-exec = { path = "../robson-exec" }
+robson-projector = { path = "../robson-projector" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

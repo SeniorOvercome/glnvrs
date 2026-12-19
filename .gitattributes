@@ -1,0 +1,27 @@
+# Enforce LF for all text files
+* text=auto eol=lf
+
+# Explicit LF for specific file types
+*.py       text eol=lf
+*.yaml     text eol=lf
+*.yml      text eol=lf
+*.md       text eol=lf
+*.toml     text eol=lf
+*.json     text eol=lf
+*.txt      text eol=lf
+*.sh       text eol=lf
+*.env      text eol=lf
+
+# Binary files
+*.png      binary
+*.jpg      binary
+*.jpeg     binary
+*.gif      binary
+*.ico      binary
+*.pdf      binary
+*.db       binary
+*.bin      binary
+
+# Keep the original historical release CRLF body and final EOF bytes reproducible.
+# Whitespace checks are disabled only for this immutable audit artifact.
+docs/releases/archive/v2.5.0-original-github-release.md -text -whitespace

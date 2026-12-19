@@ -1,0 +1,54 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+# osv-scanner exceptions (guardrails CI — AGENTS.md invariant 14).
+#
+# Every entry here is a documented, dated exception for a finding with NO
+# fixed release on our dependency path. Never add an entry for a finding
+# that has a fix — update the dependency instead. Re-audit on each entry's
+# stated condition.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2023-0071"
+reason = "rsa (Marvin timing attack): no fixed release exists. Two inclusion paths as of 2026-09-11: (1) sqlx's optional sqlx-mysql — robson enables postgres only, so unused there; (2) jsonwebtoken's rust_crypto feature (ADR-0054, RS256 Google ID token verification in robsond), which IS compiled and actively used. The Marvin attack leaks the *private* key via timing sidechannels in PKCS#1v1.5 decryption/signing (see the advisory: 'information about the private key is leaked'); robsond only ever performs RS256 *verification* with a *public* key built from Google's published JWKS (robsond/src/auth.rs, robsond/src/google_jwks.rs) and never holds or uses an RSA private key, so this attack's precondition (attacker-observable timing over private-key-dependent computation) does not apply to that path either. Re-evaluate when rsa ships a fix, sqlx drops the optional edge, or jsonwebtoken's usage here changes to include private-key operations. (2026-09-11)"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0437"
+reason = "protobuf 2.x (recursion crash in parsing): fix requires protobuf 3.x, a semver-major only consumable when prometheus updates its dependency. Exposure is limited to the /metrics exposition path, which is cluster-internal. Re-evaluate on prometheus crate releases. (2026-07-05)"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0235"
+reason = "rkyv 0.7 (validation bypass): fix is rkyv 0.8.17, a semver-major only consumable when rust_decimal updates its optional dependency edge (still 0.7 as of rust_decimal 1.42). rkyv is an unenabled optional feature of rust_decimal — it is never compiled into any robson binary (cargo tree -i rkyv is empty on every target). Re-evaluate on rust_decimal releases. (2026-08-04)"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0387"
+reason = "crypto-bigint 0.5.5 (timing variability in constant-time ops): fix is 0.7.6, a semver-major reachable only when jsonwebtoken moves from p256 0.13 / elliptic-curve 0.13 to the 0.14 RustCrypto line. Inclusion path: jsonwebtoken rust_crypto -> p256 -> elliptic-curve -> crypto-bigint, i.e. ES256 support that robsond never exercises: the verifier is pinned to Algorithm::RS256 (robsond/src/auth.rs) for Google ID tokens built from the public JWKS. The advisory concerns secret-dependent arithmetic (private keys, signing, inversion of secrets); robsond holds no private key and performs no ECDSA operation at all. Re-evaluate when jsonwebtoken updates its p256/elliptic-curve edge. (2026-10-28)"
+
+[[IgnoredVulns]]
+id = "GHSA-qwgh-2vcv-g2f7"
+reason = "block-buffer 0.10.4 (caught panic inside a digest compress callback leaves the inline cursor corrupted, enabling OOB access afterwards): fix is 0.12.1, reachable only through digest/sha2 0.11, a semver-major across the RustCrypto tree pulled by sqlx, reqwest/rustls and jsonwebtoken. Precondition: catching a panic raised from within a hash compress callback and then reusing the same buffer. robsond never wraps hashing in catch_unwind; a panic there propagates and the task/process ends (panic = abort for the daemon's purposes), so the corrupted-buffer state is never observed. Re-evaluate when the dependency tree moves to digest 0.11. No RUSTSEC id yet, hence absent from .cargo/audit.toml. (2026-10-28)"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0459"
+reason = "libsqlite3-sys 0.30.1 (bundled SQLite < 3.54.0 can return uninitialized page-cache memory when opening a crafted database with a sibling -wal file of a different page size): fix is 0.39.0, and no sqlx release accepts it — sqlx-sqlite 0.8.0 requires ^0.28.0, 0.8.1–0.8.6 require ^0.30.1 and 0.9.0 requires >=0.30.1, <0.38.0. Inclusion path: sqlx's optional sqlx-sqlite (listed by sqlx and sqlx-macros-core), which robson never enables — every crate uses sqlx with postgres only, so cargo tree -i libsqlite3-sys and -i sqlx-sqlite are empty on every target with --all-features, and no robson code opens a SQLite file. Re-evaluate when an sqlx release accepts libsqlite3-sys >= 0.39 or when any path compiles SQLite (sqlx's sqlite, sqlite-unbundled or all-databases features, or a new dependency or tool); remove this entry if sqlx drops the lockfile edge. (2026-11-09)"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0620"
+reason = "curve25519-dalek 4.1.3 (scalar multiplication bug in the AVX-512 backend): fix is 5.1.0, a semver-major reachable only through ed25519-dalek 3 and jsonwebtoken 12, a separate upgrade of the operator login path. Precondition absent: in 4.0.0 to 4.1.3 that backend exists only in nightly builds (see the advisory), and robson builds on the pinned stable toolchain (rust-toolchain.toml and the Dockerfile builder); the serial, fiat and AVX2 backends are not affected. Inclusion path: jsonwebtoken rust_crypto -> ed25519-dalek, i.e. EdDSA support that robsond never exercises: the verifier is pinned to Algorithm::RS256 (robsond/src/auth.rs). Remove when jsonwebtoken moves to 12 or later; re-evaluate on any nightly build. (2026-12-11)"
+
+# --- frontend/pnpm-lock.yaml (scanned since 2026-11-03) ---
+
+[[IgnoredVulns]]
+id = "GHSA-27mw-82g8-phjj"
+reason = "@sveltejs/kit < 3.0.0 (unescaped cache-control value in a prerendered <meta http-equiv> tag): fix is SvelteKit 3.0.0, a semver-major that requires Vite 8 (rolldown), @sveltejs/vite-plugin-svelte 7, TypeScript 6 and Node >= 22.17, while the production image (frontend/Dockerfile) and CI run Node 20 — a deliberate migration PR, not a bump. Precondition absent: the trigger is setHeaders({'cache-control': <untrusted>}) at prerender time; the frontend never calls setHeaders (grep setHeaders src/ is empty) and prerenders only its own static shell (ssr=false, prerender=true in src/routes/+layout.ts) with no request-derived input. Re-evaluate when the SvelteKit 3 migration lands. (2026-11-03)"
+
+[[IgnoredVulns]]
+id = "GHSA-pfhg-q3qv-9q6r"
+reason = "@sveltejs/kit < 3.0.0 (open redirect through enhanced form actions on routes accepting '//' paths): same semver-major fix and Node 22 blocker as GHSA-27mw-82g8-phjj. Precondition absent: the frontend is a static SPA (adapter-static, ssr=false) with no +page.server.ts, no form actions and no use:enhance (grep use:enhance src/ is empty); there is no server to redirect. Re-evaluate when the SvelteKit 3 migration lands. (2026-11-03)"
+
+[[IgnoredVulns]]
+id = "GHSA-gcqx-w48m-w2h4"
+reason = "deepmerge 4.3.1 (prototype pollution via attacker-supplied source objects in mergeObject): no fixed release exists. Two inclusion paths: (1) svelte-i18n 4.0.1 at runtime, which merges only the locale dictionaries the app itself ships (src/lib/i18n/pt-BR.json and en.json, registered in src/lib/i18n/index.ts) — no user- or network-supplied object ever reaches it; (2) @sveltejs/vite-plugin-svelte 6.x at build time, merging the project's own Vite/Svelte config. Re-evaluate when deepmerge publishes a fix or svelte-i18n changes its merge dependency. (2026-11-03)"
+
+[[IgnoredVulns]]
+id = "GHSA-fc5q-39xc-vjpf"
+ignoreUntil = 2026-12-18T00:00:00Z
+reason = "picomatch <= 4.0.7 (ReDoS through repeated extglobs in attacker-supplied patterns): no fixed release exists (latest 4.0.7, advisory first_patched_version null as of 2026-11-18). Pulled only by frontend build/test tooling (vite, vitest, svelte-check, tinyglobby/fdir); the production image contains only the static build output. Patterns are the repository's own config globs. Operator-approved on 2026-11-18 for this advisory only, expiring 2026-12-18T00:00:00Z; remove and bump as soon as a fixed release exists. (2026-11-18)"

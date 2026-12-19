@@ -1,0 +1,3016 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+//! Robson v2 Engine Layer
+//!
+//! Pure decision logic for position management.
+//! The Engine is deterministic: same input always produces same output.
+//!
+//! # Key Concepts
+//!
+//! - **No I/O**: Engine never touches network, database, or filesystem
+//! - **Pure Functions**: `process(input) -> decisions`
+//! - **Trailing Stop**: Discrete step trailing (v3 policy). Stop moves in
+//!   integer multiples of the span (tech stop distance). Never reacts to
+//!   partial movement.
+//!
+//! # Example
+//!
+//! ```
+//! use chrono::Utc;
+//! use robson_domain::{Position, Price, RiskConfig, Side, Symbol};
+//! use robson_engine::{Engine, EngineAction, MarketData};
+//! use rust_decimal_macros::dec;
+//! use uuid::Uuid;
+//!
+//! // Create engine with risk config
+//! let config = RiskConfig::new(dec!(10000)).unwrap();
+//! let engine = Engine::new(config);
+//!
+//! // Engine processes active positions and returns actions
+//! // (See process_active_position for full example)
+//! ```
+
+#![warn(clippy::all)]
+
+// Trading strategy modules
+pub mod risk;
+pub mod signal_strategy;
+pub mod stop_quality_classifier;
+pub mod technical_stop_analyzer;
+pub mod trailing_stop;
+
+use chrono::{DateTime, Utc};
+// Re-export risk types for convenience
+pub use risk::{
+    PositionSummary, ProposedTrade, RiskCheck, RiskContext, RiskGate, RiskLimits, RiskVerdict,
+};
+use robson_domain::{
+    build_executable_stop_plan, size_entry, DetectorSignal, Event, ExecutableSpanSource,
+    ExecutableStopPlan, ExitReason, Position, PositionId, PositionState, Price, Quantity,
+    RiskConfig, Side, StopPlanInputs, StopPolicy, Symbol, SymbolTradingRules,
+    TechnicalStopDistance,
+};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+pub use signal_strategy::{
+    KeyLevelKind, KeyLevelStrategy, ReversalPattern, ReversalPatternStrategy, SignalContext,
+    SignalDecision, SignalReason, SignalStrategy, SmaCrossoverStrategy, StrategyRegistry,
+};
+use thiserror::Error;
+use tracing::{debug, error};
+
+// =============================================================================
+// Engine Errors
+// =============================================================================
+
+/// Errors that can occur during engine processing
+#[derive(Debug, Clone, Error)]
+pub enum EngineError {
+    /// Position is not in expected state for operation
+    #[error("Invalid position state: expected {expected}, got {actual}")]
+    InvalidPositionState {
+        /// Expected state name
+        expected: String,
+        /// Actual state name
+        actual: String,
+    },
+
+    /// Missing required data
+    #[error("Missing required data: {0}")]
+    MissingData(String),
+
+    /// Invalid market data
+    #[error("Invalid market data: {0}")]
+    InvalidMarketData(String),
+
+    /// Domain error passthrough
+    #[error("Domain error: {0}")]
+    DomainError(#[from] robson_domain::DomainError),
+}
+
+// =============================================================================
+// Market Data
+// =============================================================================
+
+/// Real-time market data for a symbol
+///
+/// Contains the current price and timestamp.
+/// Will be extended in future phases for OHLCV data.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketData {
+    /// Trading pair symbol
+    pub symbol: Symbol,
+    /// Current market price
+    pub current_price: Price,
+    /// When this data was captured
+    pub timestamp: DateTime<Utc>,
+}
+
+impl MarketData {
+    /// Create new market data
+    pub fn new(symbol: Symbol, current_price: Price) -> Self {
+        Self {
+            symbol,
+            current_price,
+            timestamp: Utc::now(),
+        }
+    }
+
+    /// Create market data with explicit timestamp
+    pub fn with_timestamp(symbol: Symbol, current_price: Price, timestamp: DateTime<Utc>) -> Self {
+        Self { symbol, current_price, timestamp }
+    }
+}
+
+// =============================================================================
+// Engine Actions
+// =============================================================================
+
+/// Actions that the Engine decides should be executed
+///
+/// These are pure data - the execution layer handles actual I/O.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum EngineAction {
+    /// Place entry order (market order to open position)
+    ///
+    /// Emitted by `decide_entry` when detector signal is valid.
+    PlaceEntryOrder {
+        /// Position entering
+        position_id: PositionId,
+        /// Query/risk cycle identifier proving governed execution.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cycle_id: Option<uuid::Uuid>,
+        /// Symbol to trade
+        symbol: Symbol,
+        /// Order side (Long → Buy, Short → Sell)
+        side: robson_domain::OrderSide,
+        /// Calculated quantity (from position sizing)
+        quantity: Quantity,
+        /// Local order identifier (generated by engine)
+        order_id: robson_domain::OrderId,
+        /// Deterministic id sent to exchange (= signal_id.to_string())
+        client_order_id: String,
+        /// Expected entry price from signal
+        expected_price: Price,
+        /// Signal ID for idempotency tracking
+        signal_id: uuid::Uuid,
+    },
+
+    /// Update the trailing stop price (favorable price movement)
+    UpdateTrailingStop {
+        /// Position to update
+        position_id: PositionId,
+        /// Previous stop price
+        previous_stop: Price,
+        /// New stop price
+        new_stop: Price,
+        /// Price that triggered the update
+        trigger_price: Price,
+    },
+
+    /// Trigger position exit (trailing stop hit)
+    TriggerExit {
+        /// Position to exit
+        position_id: PositionId,
+        /// Reason for exit
+        reason: ExitReason,
+        /// Price that triggered the exit
+        trigger_price: Price,
+        /// Stop price that was hit
+        stop_price: Price,
+    },
+
+    /// Place exit order (market order to close position)
+    PlaceExitOrder {
+        /// Position being exited
+        position_id: PositionId,
+        /// Query/risk cycle identifier proving governed execution.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cycle_id: Option<uuid::Uuid>,
+        /// Symbol to trade
+        symbol: Symbol,
+        /// Order side (opposite of position side)
+        side: robson_domain::OrderSide,
+        /// Quantity to exit
+        quantity: Quantity,
+        /// Reason for exit
+        reason: ExitReason,
+    },
+
+    /// Place a reduce-only protective insurance stop on the exchange
+    /// (ADR-0039).
+    ///
+    /// Emitted on entry fill (and on a trailing-stop advance when no prior
+    /// stop exists). The stop price is always the position's current
+    /// chart-derived trailing stop — never a percentage of entry.
+    PlaceInsuranceStop {
+        /// Position being protected
+        position_id: PositionId,
+        /// Symbol to trade
+        symbol: Symbol,
+        /// Close side for the position (Long → Sell, Short → Buy)
+        side: robson_domain::OrderSide,
+        /// Quantity to protect (the open position size)
+        quantity: Quantity,
+        /// Executable stop price (technical stop offset by the configured
+        /// buffer; equals the technical stop when the buffer is zero)
+        stop_price: Price,
+    },
+
+    /// Cancel-replace the protective insurance stop after a trailing advance
+    /// (ADR-0039). The previous order is cancelled first; "unknown order"
+    /// errors are tolerated (the stop may have just filled).
+    ReplaceInsuranceStop {
+        /// Position being protected
+        position_id: PositionId,
+        /// Symbol to trade
+        symbol: Symbol,
+        /// Close side for the position
+        side: robson_domain::OrderSide,
+        /// Quantity to protect
+        quantity: Quantity,
+        /// Exchange order id of the previous stop being replaced
+        previous_order_id: String,
+        /// New chart-derived trailing stop price
+        new_stop_price: Price,
+    },
+
+    /// Cancel the protective insurance stop (ADR-0039).
+    ///
+    /// Inserted before `PlaceExitOrder` so a reduce-only stop and a market
+    /// exit never coexist. "Unknown order" errors are tolerated.
+    CancelInsuranceStop {
+        /// Position being exited
+        position_id: PositionId,
+        /// Symbol to trade
+        symbol: Symbol,
+        /// Exchange order id of the stop to cancel
+        order_id: String,
+    },
+
+    /// Emit domain event for audit/persistence
+    EmitEvent(Event),
+}
+
+impl EngineAction {
+    /// Return this action with order-placement audit events stamped with the
+    /// execution cycle id.
+    pub fn with_cycle_id(self, cycle_id: uuid::Uuid) -> Self {
+        match self {
+            EngineAction::EmitEvent(Event::EntryOrderPlaced {
+                position_id,
+                cycle_id: existing_cycle_id,
+                order_id,
+                expected_price,
+                quantity,
+                signal_id,
+                timestamp,
+            }) => EngineAction::EmitEvent(Event::EntryOrderPlaced {
+                position_id,
+                cycle_id: existing_cycle_id.or(Some(cycle_id)),
+                order_id,
+                expected_price,
+                quantity,
+                signal_id,
+                timestamp,
+            }),
+            EngineAction::EmitEvent(Event::EntryOrderRequested {
+                position_id,
+                cycle_id: existing_cycle_id,
+                order_id,
+                client_order_id,
+                expected_price,
+                quantity,
+                signal_id,
+                timestamp,
+            }) => EngineAction::EmitEvent(Event::EntryOrderRequested {
+                position_id,
+                cycle_id: existing_cycle_id.or(Some(cycle_id)),
+                order_id,
+                client_order_id,
+                expected_price,
+                quantity,
+                signal_id,
+                timestamp,
+            }),
+            EngineAction::PlaceEntryOrder {
+                position_id,
+                cycle_id: existing_cycle_id,
+                symbol,
+                side,
+                quantity,
+                order_id,
+                client_order_id,
+                expected_price,
+                signal_id,
+            } => EngineAction::PlaceEntryOrder {
+                position_id,
+                cycle_id: existing_cycle_id.or(Some(cycle_id)),
+                symbol,
+                side,
+                quantity,
+                order_id,
+                client_order_id,
+                expected_price,
+                signal_id,
+            },
+            EngineAction::EmitEvent(Event::ExitOrderPlaced {
+                position_id,
+                cycle_id: existing_cycle_id,
+                order_id,
+                expected_price,
+                quantity,
+                exit_reason,
+                timestamp,
+            }) => EngineAction::EmitEvent(Event::ExitOrderPlaced {
+                position_id,
+                cycle_id: existing_cycle_id.or(Some(cycle_id)),
+                order_id,
+                expected_price,
+                quantity,
+                exit_reason,
+                timestamp,
+            }),
+            EngineAction::PlaceExitOrder {
+                position_id,
+                cycle_id: existing_cycle_id,
+                symbol,
+                side,
+                quantity,
+                reason,
+            } => EngineAction::PlaceExitOrder {
+                position_id,
+                cycle_id: existing_cycle_id.or(Some(cycle_id)),
+                symbol,
+                side,
+                quantity,
+                reason,
+            },
+            other => other,
+        }
+    }
+}
+
+// =============================================================================
+// Engine Decision
+// =============================================================================
+
+/// Result of engine processing
+///
+/// Contains the actions to execute and the updated position state.
+#[derive(Debug, Clone)]
+pub struct EngineDecision {
+    /// Actions to execute (in order)
+    pub actions: Vec<EngineAction>,
+    /// Updated position state (if changed)
+    pub updated_position: Option<Position>,
+    /// Planned worst-case loss of the entry decided here (cost-priced per
+    /// ADR-0039: per-unit worst loss × final quantity). The risk gate charges
+    /// this against the monthly budget instead of the full 1% cap (ADR-0043).
+    /// `None` for non-entry decisions.
+    pub planned_entry_risk: Option<Decimal>,
+}
+
+impl EngineDecision {
+    /// Create an empty decision (no actions needed)
+    pub fn no_action() -> Self {
+        Self {
+            actions: vec![],
+            updated_position: None,
+            planned_entry_risk: None,
+        }
+    }
+
+    /// Create a decision with actions
+    pub fn with_actions(actions: Vec<EngineAction>) -> Self {
+        Self {
+            actions,
+            updated_position: None,
+            planned_entry_risk: None,
+        }
+    }
+
+    /// Create a decision with actions and updated position
+    pub fn with_position(actions: Vec<EngineAction>, position: Position) -> Self {
+        Self {
+            actions,
+            updated_position: Some(position),
+            planned_entry_risk: None,
+        }
+    }
+
+    /// Check if any actions were decided
+    pub fn has_actions(&self) -> bool {
+        !self.actions.is_empty()
+    }
+}
+
+// =============================================================================
+// Engine
+// =============================================================================
+
+/// Pure decision engine for position management
+///
+/// The Engine processes positions and market data to decide actions.
+/// It is completely deterministic and performs no I/O.
+///
+/// # Responsibilities
+///
+/// 1. **Trailing Stop Updates**: When price moves favorably, update the stop
+/// 2. **Exit Triggers**: When price hits trailing stop, trigger exit
+/// 3. **Event Generation**: Emit events for all state changes
+///
+/// # Example
+///
+/// ```text
+/// let engine = Engine::new(risk_config);
+/// let decision = engine.process_active_position(&position, &market_data)?;
+/// for action in decision.actions {
+///     executor.execute(action).await?;
+/// }
+/// ```
+#[derive(Debug, Clone)]
+pub struct Engine {
+    /// Risk configuration
+    risk_config: RiskConfig,
+}
+
+impl Engine {
+    /// Create a new Engine with risk configuration
+    pub fn new(risk_config: RiskConfig) -> Self {
+        Self { risk_config }
+    }
+
+    /// Get the risk configuration
+    pub fn risk_config(&self) -> &RiskConfig {
+        &self.risk_config
+    }
+
+    /// Update the risk configuration (e.g., when operator provides new
+    /// capital).
+    pub fn update_risk_config(&mut self, risk_config: RiskConfig) {
+        self.risk_config = risk_config;
+    }
+
+    // =========================================================================
+    // Entry Logic
+    // =========================================================================
+
+    /// Process detector signal to decide entry
+    ///
+    /// Called when a DetectorTask fires a signal for an Armed position.
+    /// Validates the signal, calculates position size, and returns entry
+    /// actions.
+    ///
+    /// # Arguments
+    ///
+    /// * `position` - The armed position (must be in Armed state)
+    /// * `signal` - The detector signal with entry parameters
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(EngineDecision)` with EntryOrderRequested + PlaceEntryOrder
+    ///   actions
+    /// * `Err(EngineError)` if validation fails
+    ///
+    /// # State Transition
+    ///
+    /// ```text
+    /// Armed → Armed (Entering only after EntryOrderAccepted)
+    /// ```
+    pub fn decide_entry(
+        &self,
+        position: &Position,
+        signal: &DetectorSignal,
+        available_quote: Option<Decimal>,
+    ) -> Result<EngineDecision, EngineError> {
+        self.decide_entry_with_rules(position, signal, available_quote, None)
+    }
+
+    /// [`Self::decide_entry`] with runtime symbol trading rules (issue #154).
+    ///
+    /// Rules are required when the position's stop policy is
+    /// `ExecutableSpan` (the executable trigger must be tick-quantized and the
+    /// quantity lot-quantized); a legacy position sizes without them, the
+    /// historical behavior.
+    pub fn decide_entry_with_rules(
+        &self,
+        position: &Position,
+        signal: &DetectorSignal,
+        available_quote: Option<Decimal>,
+        rules: Option<&SymbolTradingRules>,
+    ) -> Result<EngineDecision, EngineError> {
+        // 1. Validate position is Armed
+        if !matches!(position.state, PositionState::Armed) {
+            return Err(EngineError::InvalidPositionState {
+                expected: "armed".to_string(),
+                actual: position.state.name().to_string(),
+            });
+        }
+
+        // 2. Validate signal matches position
+        signal.validate_for_position(position).map_err(EngineError::DomainError)?;
+
+        // ADR-0052 admission evidence is write-once. Its presence on an
+        // Armed position means an earlier admission partially completed and
+        // must be recovered explicitly; deriving a second ruler would make S
+        // mutable across retries or metadata refreshes.
+        if position.carries_admission_evidence() {
+            return Err(EngineError::DomainError(
+                robson_domain::DomainError::AdmissionEvidenceAlreadyPresent(
+                    "ExecutableSpan position already contains immutable admission evidence"
+                        .to_string(),
+                ),
+            ));
+        }
+
+        // 3. Validate and get tech stop distance (single bounds source, ADR-0050 §5)
+        let tech_stop = signal.tech_stop_distance();
+        tech_stop
+            .validate_with_bounds(&self.risk_config.stop_distance_bounds())
+            .map_err(EngineError::DomainError)?;
+
+        // 4. Resolve the executable stop plan ONCE (issue #154): guard-aware basis
+        //    (ADR-0042), capped buffer and tick quantization under ExecutableSpan, the
+        //    historical uncapped derivation under legacy. Sizing, the soft exit, and
+        //    the insurance stop all price the SAME trigger from here on.
+        let guard = signal
+            .technical_stop_analysis
+            .as_ref()
+            .and_then(|audit| audit.invalidation_guard_level);
+        let plan = build_executable_stop_plan(StopPlanInputs {
+            policy: position.stop_policy,
+            side: position.side,
+            technical_stop: tech_stop.initial_stop,
+            guard,
+            entry_reference: Some(signal.entry_price),
+            technical_span: Some(tech_stop.span()),
+            stop_buffer_bps: self.stop_buffer_bps_for(position),
+            executable_span_source: ExecutableSpanSource::Admission,
+            rules,
+        })
+        .map_err(EngineError::DomainError)?;
+
+        // Size from the plan (ADR-0050 §3): adverse-fill costing, four-stage
+        // bounds validation (the typed executable-stage rejection included),
+        // capital cap against the live balance, and lot-step quantization
+        // down. The planned risk is recomputed from the FINAL quantity and
+        // an overrun is an error, never a clamped report.
+        let sized = size_entry(
+            &self.risk_config,
+            &signal.entry_price,
+            &tech_stop,
+            &plan,
+            available_quote,
+            rules,
+        )
+        .map_err(EngineError::DomainError)?;
+        let quantity = sized.quantity;
+        let planned_entry_risk = sized.planned_risk;
+        let (initial_executable_stop, executable_span, cap_basis_distance, tick_size) =
+            match plan.policy {
+                StopPolicy::LegacyUncapped => (None, None, None, None),
+                StopPolicy::ExecutableSpan => (
+                    Some(plan.trigger),
+                    plan.executable_span,
+                    plan.cap_basis_distance,
+                    plan.tick_size,
+                ),
+            };
+        // The rules that priced this admission, persisted with the leg for
+        // risk reduction (ADR-0056 §5). Legacy positions derive without rules.
+        let rules_snapshot = match plan.policy {
+            StopPolicy::LegacyUncapped => None,
+            StopPolicy::ExecutableSpan => rules.cloned(),
+        };
+
+        debug!(
+            position_id = %position.id,
+            signal_id = %signal.signal_id,
+            entry_price = %signal.entry_price,
+            stop_loss = %signal.stop_loss,
+            quantity = %quantity,
+            "Entry signal received, requesting entry order"
+        );
+
+        // 5. Generate entry order ID and deterministic client_order_id
+        let entry_order_id = uuid::Uuid::now_v7();
+        let client_order_id = signal.signal_id.to_string();
+
+        // 6. Build actions — no Entering transition until exchange ack
+        let actions = vec![
+            // Emit signal received event (audit)
+            EngineAction::EmitEvent(Event::EntrySignalReceived {
+                position_id: position.id,
+                signal_id: signal.signal_id,
+                entry_price: signal.entry_price,
+                stop_loss: signal.stop_loss,
+                quantity,
+                initial_executable_stop,
+                executable_span,
+                cap_basis_distance,
+                tick_size,
+                rules_snapshot,
+                timestamp: Utc::now(),
+            }),
+            // Emit governed intent (pre-exchange, cycle_id stamped by GovernedAction)
+            EngineAction::EmitEvent(Event::EntryOrderRequested {
+                position_id: position.id,
+                cycle_id: None,
+                order_id: entry_order_id,
+                client_order_id: client_order_id.clone(),
+                expected_price: signal.entry_price,
+                quantity,
+                signal_id: signal.signal_id,
+                timestamp: Utc::now(),
+            }),
+            // Place entry order on exchange
+            EngineAction::PlaceEntryOrder {
+                position_id: position.id,
+                cycle_id: None,
+                symbol: position.clone().symbol,
+                side: position.side.entry_action(),
+                quantity,
+                order_id: entry_order_id,
+                client_order_id,
+                expected_price: signal.entry_price,
+                signal_id: signal.signal_id,
+            },
+        ];
+
+        // Position stays Armed — Entering only after EntryOrderAccepted from executor.
+        Ok(EngineDecision {
+            actions,
+            updated_position: None,
+            planned_entry_risk: Some(planned_entry_risk),
+        })
+    }
+
+    /// Process entry order fill
+    ///
+    /// Called when the entry market order is filled.
+    /// Transitions position to Active state with initial trailing stop.
+    ///
+    /// # Arguments
+    ///
+    /// * `position` - The entering position (must be in Entering state)
+    /// * `fill_price` - Actual fill price from exchange
+    /// * `filled_quantity` - Actual filled quantity
+    /// * `fee` - Trading fee paid (from OrderResult)
+    /// * `filled_at` - When the fill occurred (from exchange, not local clock)
+    /// * `exchange_position_id` - Optional exchange-assigned position ID
+    /// * `invalidation_guard_level` - Entry-time invalidation guard level
+    ///   (ADR-0042), sourced from the detector signal/audit. Carried onto the
+    ///   `Active` state and the `EntryFilled` event so the executable stop
+    ///   (soft exit + insurance) stays clamped to the recent adverse extreme
+    ///   until the first trailing advance releases it.
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(EngineDecision)` with updated position in Active state
+    /// * `Err(EngineError)` if validation fails
+    ///
+    /// # State Transition
+    ///
+    /// ```text
+    /// Entering → Active (trailing stop = entry - tech_distance)
+    /// ```
+    pub fn process_entry_fill(
+        &self,
+        position: &Position,
+        fill_price: Price,
+        filled_quantity: Quantity,
+        fee: rust_decimal::Decimal,
+        filled_at: DateTime<Utc>,
+        exchange_position_id: Option<String>,
+        invalidation_guard_level: Option<Price>,
+    ) -> Result<EngineDecision, EngineError> {
+        self.process_entry_fill_with_rules(
+            position,
+            fill_price,
+            filled_quantity,
+            fee,
+            filled_at,
+            exchange_position_id,
+            invalidation_guard_level,
+            None,
+        )
+    }
+
+    /// [`Self::process_entry_fill`] with runtime symbol trading rules so the
+    /// insurance stop is placed at the plan's tick-quantized trigger
+    /// (issue #154).
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_entry_fill_with_rules(
+        &self,
+        position: &Position,
+        fill_price: Price,
+        filled_quantity: Quantity,
+        fee: rust_decimal::Decimal,
+        filled_at: DateTime<Utc>,
+        exchange_position_id: Option<String>,
+        invalidation_guard_level: Option<Price>,
+        rules: Option<&SymbolTradingRules>,
+    ) -> Result<EngineDecision, EngineError> {
+        // 1. Validate position is Entering
+        let entry_order_id = match &position.state {
+            PositionState::Entering {
+                entry_order_id,
+                expected_entry: _,
+                signal_id: _,
+            } => *entry_order_id,
+            other => {
+                return Err(EngineError::InvalidPositionState {
+                    expected: "entering".to_string(),
+                    actual: other.name().to_string(),
+                });
+            },
+        };
+
+        // 2. Get tech stop distance
+        let tech_stop = position.tech_stop_distance.as_ref().ok_or_else(|| {
+            EngineError::MissingData("Position missing tech_stop_distance".to_string())
+        })?;
+
+        // 3. Initial trailing stop = the technical stop itself (no movement yet) In v3
+        //    discrete trailing, the stop only moves after a full span of profit. At
+        //    entry, zero spans have been completed, so the stop is the initial tech
+        //    stop.
+        let initial_trailing_stop = tech_stop.initial_stop;
+
+        debug!(
+            position_id = %position.id,
+            fill_price = %fill_price,
+            filled_quantity = %filled_quantity,
+            initial_trailing_stop = %initial_trailing_stop,
+            "Entry filled, position now active"
+        );
+
+        // 4. Create updated position in Active state
+        let mut updated_position = position.clone();
+        updated_position.state = PositionState::Active {
+            current_price: fill_price,
+            trailing_stop: initial_trailing_stop,
+            favorable_extreme: fill_price,
+            extreme_at: filled_at,
+            insurance_stop_id: None, // No insurance stop (Robson manages exits)
+            // Entry-time invalidation guard (ADR-0042): clamps the effective
+            // stop until the first trailing advance releases it.
+            invalidation_guard_level,
+            last_emitted_stop: None, // No stop emitted yet
+        };
+        updated_position.entry_price = Some(fill_price);
+        updated_position.quantity = filled_quantity;
+        updated_position.fees_paid = fee;
+        updated_position.entry_filled_at = Some(filled_at);
+        updated_position.updated_at = filled_at;
+
+        // Resolve protection from LIVE trading rules at fill. The persisted
+        // admission trigger is an assertion, not the execution source: an
+        // exchange tick-size refresh must move both software and insurance
+        // protection to the same live grid. A real fill is never left
+        // unprotected because resolution failed — fall back first to the
+        // persisted admission trigger, then to the chart-derived initial
+        // trailing stop, and emit durable quarantine-style evidence.
+        let (insurance_trigger, protection_alert) = match position.stop_policy {
+            StopPolicy::ExecutableSpan => match self.stop_plan(
+                &updated_position,
+                initial_trailing_stop,
+                invalidation_guard_level,
+                rules,
+            ) {
+                Ok(live_plan) => {
+                    let drift_event = position.initial_executable_stop.and_then(|persisted| {
+                        (persisted != live_plan.trigger).then(|| {
+                            error!(
+                                position_id = %position.id,
+                                persisted_trigger = %persisted,
+                                live_trigger = %live_plan.trigger,
+                                tick_size_at_admission = ?position.tick_size_at_admission,
+                                live_tick_size = ?live_plan.tick_size,
+                                "CRITICAL: fill-time executable-stop quantization drift detected; live trigger wins"
+                            );
+                            Event::ExecutableStopPlanDriftDetected {
+                                position_id: position.id,
+                                persisted_trigger: persisted,
+                                live_trigger: live_plan.trigger,
+                                tick_size_at_admission: position.tick_size_at_admission,
+                                live_tick_size: live_plan.tick_size,
+                                severity: "critical".to_string(),
+                                timestamp: filled_at,
+                            }
+                        })
+                    });
+                    (live_plan.trigger, drift_event)
+                },
+                Err(live_error) => {
+                    let (fallback_trigger, fallback_source) = match position.initial_executable_stop
+                    {
+                        Some(persisted) => (persisted, "persisted_initial_executable_stop"),
+                        None => (initial_trailing_stop, "initial_trailing_stop"),
+                    };
+                    error!(
+                        position_id = %position.id,
+                        error = %live_error,
+                        %fallback_source,
+                        fallback_trigger = %fallback_trigger,
+                        "CRITICAL: live executable-stop resolution failed after a real fill; placing fallback insurance and quarantining for operator review"
+                    );
+                    (
+                        fallback_trigger,
+                        Some(Event::EntryFillProtectionFallback {
+                            position_id: position.id,
+                            live_resolution_error: live_error.to_string(),
+                            fallback_source: fallback_source.to_string(),
+                            fallback_trigger,
+                            persisted_trigger: position.initial_executable_stop,
+                            tick_size_at_admission: position.tick_size_at_admission,
+                            live_tick_size: rules.map(SymbolTradingRules::tick_size),
+                            requires_operator_review: true,
+                            timestamp: filled_at,
+                        }),
+                    )
+                },
+            },
+            StopPolicy::LegacyUncapped => {
+                let trigger = self
+                    .stop_plan(
+                        &updated_position,
+                        initial_trailing_stop,
+                        invalidation_guard_level,
+                        rules,
+                    )?
+                    .trigger;
+                (trigger, None)
+            },
+        };
+
+        // 5. Build actions (emit event)
+        let mut actions = vec![
+            EngineAction::EmitEvent(Event::EntryFilled {
+                position_id: position.id,
+                order_id: entry_order_id,
+                fill_price,
+                filled_quantity,
+                fee,
+                initial_stop: initial_trailing_stop,
+                invalidation_guard_level,
+                exchange_position_id,
+                timestamp: filled_at,
+            }),
+            // Place a reduce-only protective stop on the exchange at the
+            // plan's executable trigger (ADR-0039/ADR-0041): the SAME price
+            // the soft exit compares against. Placement failure is tolerated
+            // by the executor (audit event) — the software stop remains the
+            // primary exit path.
+            EngineAction::PlaceInsuranceStop {
+                position_id: position.id,
+                symbol: position.symbol.clone(),
+                side: position.side.exit_action(),
+                quantity: filled_quantity,
+                stop_price: insurance_trigger,
+            },
+        ];
+        // Keep the protection action ahead of alert persistence. The daemon's
+        // non-entry batch semantics execute every action before PostgreSQL
+        // persistence, so an event-log outage cannot prevent insurance-stop
+        // placement on a fill that already happened.
+        if let Some(alert) = protection_alert {
+            actions.push(EngineAction::EmitEvent(alert));
+        }
+
+        Ok(EngineDecision::with_position(actions, updated_position))
+    }
+
+    // =========================================================================
+    // Active Position Logic (Exit/Trailing Stop)
+    // =========================================================================
+
+    /// Process an active position with current market data
+    ///
+    /// This is the main entry point for the engine.
+    /// It checks if the trailing stop should be updated or if exit should
+    /// trigger.
+    ///
+    /// # Arguments
+    ///
+    /// * `position` - The active position to process
+    /// * `market_data` - Current market data
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(EngineDecision)` - Actions to execute
+    /// * `Err(EngineError)` - If position is not active or data is invalid
+    pub fn process_active_position(
+        &self,
+        position: &Position,
+        market_data: &MarketData,
+    ) -> Result<EngineDecision, EngineError> {
+        self.process_active_position_with_rules(position, market_data, None)
+    }
+
+    /// [`Self::process_active_position`] with runtime symbol trading rules
+    /// (issue #154): the soft-exit comparison and any insurance
+    /// place/replace price derive from the SAME tick-quantized plan trigger
+    /// under `ExecutableSpan`. An executable-span position without rules is an
+    /// error (fail closed), never a silent fallback to the unquantized
+    /// derivation.
+    pub fn process_active_position_with_rules(
+        &self,
+        position: &Position,
+        market_data: &MarketData,
+        rules: Option<&SymbolTradingRules>,
+    ) -> Result<EngineDecision, EngineError> {
+        // Validate position is active
+        let (_current_price_in_state, trailing_stop, favorable_extreme, last_emitted_stop, guard) =
+            match &position.state {
+                PositionState::Active {
+                    current_price,
+                    trailing_stop,
+                    favorable_extreme,
+                    last_emitted_stop,
+                    invalidation_guard_level,
+                    ..
+                } => (
+                    *current_price,
+                    *trailing_stop,
+                    *favorable_extreme,
+                    *last_emitted_stop,
+                    *invalidation_guard_level,
+                ),
+                other => {
+                    return Err(EngineError::InvalidPositionState {
+                        expected: "active".to_string(),
+                        actual: other.name().to_string(),
+                    });
+                },
+            };
+
+        // Validate symbol matches
+        if position.symbol != market_data.symbol {
+            return Err(EngineError::InvalidMarketData(format!(
+                "Symbol mismatch: position={}, market={}",
+                position.symbol, market_data.symbol
+            )));
+        }
+
+        // Get tech stop distance
+        let tech_stop = position.tech_stop_distance.as_ref().ok_or_else(|| {
+            EngineError::MissingData("Position missing tech_stop_distance".to_string())
+        })?;
+
+        let current_price = market_data.current_price;
+        let observed_watermark =
+            Self::observed_watermark(position.side, current_price, favorable_extreme);
+
+        // Check exit first (higher priority). The comparison price is THE
+        // plan trigger — the same price the insurance stop sits at.
+        let plan = self.stop_plan(position, trailing_stop, guard, rules)?;
+        if self.should_exit(position.side, current_price, &plan) {
+            debug!(
+                position_id = %position.id,
+                current_price = %current_price,
+                trailing_stop = %trailing_stop,
+                executable_trigger = %plan.trigger,
+                "Exit triggered"
+            );
+            let monitor_tick = self.create_position_monitor_tick_event(
+                position,
+                current_price,
+                trailing_stop,
+                observed_watermark,
+                market_data.timestamp,
+            );
+            let mut decision = self.create_exit_decision(position, current_price, trailing_stop);
+            decision.actions.insert(0, EngineAction::EmitEvent(monitor_tick));
+            return Ok(decision);
+        }
+
+        // Check if trailing stop should be updated (discrete step logic)
+        if let Some(new_stop) = self.calculate_new_trailing_stop(
+            position,
+            current_price,
+            favorable_extreme,
+            trailing_stop,
+            tech_stop,
+        )? {
+            // Discrete logic already ensures monotonicity, but double-check
+            if self.is_more_favorable_stop(position.side, new_stop, trailing_stop) {
+                // Idempotency check: only emit if different from last emitted
+                if last_emitted_stop != Some(new_stop) {
+                    debug!(
+                        position_id = %position.id,
+                        current_price = %current_price,
+                        old_stop = %trailing_stop,
+                        new_stop = %new_stop,
+                        "Trailing stop updated"
+                    );
+                    return self.create_update_stop_decision(
+                        position,
+                        trailing_stop,
+                        new_stop,
+                        current_price,
+                        observed_watermark,
+                        market_data.timestamp,
+                        rules,
+                    );
+                }
+            }
+        }
+
+        let monitor_tick = self.create_position_monitor_tick_event(
+            position,
+            current_price,
+            trailing_stop,
+            observed_watermark,
+            market_data.timestamp,
+        );
+
+        // Issue #192: persist the watermark as it advances (bounded), not
+        // only when a rung completes, so restarts and the operator card see
+        // the real extreme. Carried alongside the tick so the audit-only
+        // tick throttle never drops it (a two-action decision is not a bare
+        // heartbeat).
+        let mut actions = Vec::with_capacity(2);
+        if let Some(advance) = self.create_favorable_extreme_advanced_event(
+            position,
+            favorable_extreme,
+            observed_watermark,
+            market_data.timestamp,
+        ) {
+            actions.push(EngineAction::EmitEvent(advance));
+        }
+        actions.push(EngineAction::EmitEvent(monitor_tick));
+        Ok(EngineDecision::with_actions(actions))
+    }
+
+    /// Persistence step for the favorable watermark (issue #192): a tenth of
+    /// the executable span (ADR-0052) or of the technical span on legacy
+    /// positions; 10 bps of price when neither is known.
+    fn favorable_extreme_step(position: &Position, price: Price) -> Decimal {
+        let span = position
+            .executable_span
+            .or_else(|| position.tech_stop_distance.as_ref().map(|t| t.span()));
+        match span {
+            Some(span) if span > Decimal::ZERO => span / Decimal::from(10),
+            _ => price.as_decimal() * Decimal::new(1, 3),
+        }
+    }
+
+    /// Emit `FavorableExtremeAdvanced` when the observed watermark beats the
+    /// persisted extreme by at least one persistence step. Pure.
+    fn create_favorable_extreme_advanced_event(
+        &self,
+        position: &Position,
+        persisted_extreme: Price,
+        observed_watermark: Price,
+        timestamp: DateTime<Utc>,
+    ) -> Option<Event> {
+        let advance = match position.side {
+            Side::Long => observed_watermark.as_decimal() - persisted_extreme.as_decimal(),
+            Side::Short => persisted_extreme.as_decimal() - observed_watermark.as_decimal(),
+        };
+        if advance <= Decimal::ZERO {
+            return None;
+        }
+        if advance < Self::favorable_extreme_step(position, observed_watermark) {
+            return None;
+        }
+        Some(Event::FavorableExtremeAdvanced {
+            position_id: position.id,
+            previous_extreme: persisted_extreme,
+            favorable_extreme: observed_watermark,
+            timestamp,
+        })
+    }
+
+    /// The ADR-0041 buffer this position's executable stop derives with:
+    /// the arm-time snapshot when present (issue #154: a config change
+    /// between restarts must not move a live stop), else the live config
+    /// (positions armed before versioning, the historical behavior).
+    fn stop_buffer_bps_for(&self, position: &Position) -> Decimal {
+        position
+            .stop_buffer_bps_at_arm
+            .unwrap_or_else(|| self.risk_config.stop_buffer_bps())
+    }
+
+    /// The signal entry reference the stop plan was priced against. New
+    /// projections persist it directly; pre-migration executable-span state
+    /// falls back to the reference embedded in the technical stop, and legacy
+    /// state ultimately retains its historical fill-price fallback.
+    fn plan_entry_reference(position: &Position) -> Option<Price> {
+        position
+            .stop_plan_entry_reference
+            .or_else(|| position.tech_stop_distance.as_ref().map(|tech_stop| tech_stop.entry_price))
+            .or(position.entry_price)
+    }
+
+    /// Resolve the executable stop plan for a live position (issue #154):
+    /// the SINGLE derivation behind the soft-exit comparison, insurance
+    /// placement/replacement, the API, and startup recovery. The technical
+    /// stop stays the conceptual reference everywhere (trailing ladder,
+    /// events, persistence); execution triggers at the plan trigger.
+    pub fn stop_plan(
+        &self,
+        position: &Position,
+        technical_stop: Price,
+        guard: Option<Price>,
+        rules: Option<&SymbolTradingRules>,
+    ) -> Result<ExecutableStopPlan, EngineError> {
+        build_executable_stop_plan(StopPlanInputs {
+            policy: position.stop_policy,
+            side: position.side,
+            technical_stop,
+            guard,
+            entry_reference: Self::plan_entry_reference(position),
+            technical_span: position.tech_stop_distance.as_ref().map(|t| t.span()),
+            stop_buffer_bps: self.stop_buffer_bps_for(position),
+            executable_span_source: match position.stop_policy {
+                StopPolicy::LegacyUncapped => ExecutableSpanSource::Admission,
+                StopPolicy::ExecutableSpan => ExecutableSpanSource::Persisted {
+                    executable_span: position.executable_span,
+                    cap_basis_distance: position.cap_basis_distance,
+                },
+            },
+            rules,
+        })
+        .map_err(EngineError::DomainError)
+    }
+
+    /// Check if position should exit (executable stop hit)
+    ///
+    /// The comparison uses the plan trigger — the same executable price the
+    /// exchange-side insurance stop sits at (ADR-0041 single-price
+    /// invariant).
+    fn should_exit(&self, side: Side, current_price: Price, plan: &ExecutableStopPlan) -> bool {
+        match side {
+            // LONG: exit when price drops to or below the executable stop
+            Side::Long => current_price.as_decimal() <= plan.trigger.as_decimal(),
+            // SHORT: exit when price rises to or above the executable stop
+            Side::Short => current_price.as_decimal() >= plan.trigger.as_decimal(),
+        }
+    }
+
+    /// Calculate new trailing stop using v3 discrete step (span/palmo) logic
+    ///
+    /// The stop moves in integer multiples of the span, anchored to entry
+    /// price. Returns `Some(new_stop)` only when a FULL span step has been
+    /// completed. Returns `None` for partial movements.
+    fn calculate_new_trailing_stop(
+        &self,
+        position: &Position,
+        current_price: Price,
+        favorable_extreme: Price,
+        trailing_stop: Price,
+        tech_stop: &TechnicalStopDistance,
+    ) -> Result<Option<Price>, EngineError> {
+        let span = match position.stop_policy {
+            // Preserve the historical ladder input without transformation.
+            StopPolicy::LegacyUncapped => tech_stop.distance,
+            StopPolicy::ExecutableSpan => {
+                let span = position.executable_span.ok_or_else(|| {
+                    EngineError::DomainError(robson_domain::DomainError::DegenerateStopSpan(
+                        "ExecutableSpan position missing persisted executable_span".to_string(),
+                    ))
+                })?;
+                if span <= Decimal::ZERO {
+                    return Err(EngineError::DomainError(
+                        robson_domain::DomainError::DegenerateStopSpan(format!(
+                            "ExecutableSpan executable_span must be positive: {span}"
+                        )),
+                    ));
+                }
+                span
+            },
+        };
+        let update = trailing_stop::update_trailing_stop_discrete(
+            position.side,
+            current_price,
+            favorable_extreme,
+            trailing_stop,
+            tech_stop.entry_price,
+            span,
+        );
+        Ok(update.map(|u| u.new_stop))
+    }
+
+    /// Check if new stop is more favorable than current stop
+    fn is_more_favorable_stop(&self, side: Side, new_stop: Price, current_stop: Price) -> bool {
+        match side {
+            // LONG: higher stop is more favorable
+            Side::Long => new_stop.as_decimal() > current_stop.as_decimal(),
+            // SHORT: lower stop is more favorable
+            Side::Short => new_stop.as_decimal() < current_stop.as_decimal(),
+        }
+    }
+
+    /// Compute the best favorable price visible at this tick.
+    fn observed_watermark(side: Side, current_price: Price, favorable_extreme: Price) -> Price {
+        match side {
+            Side::Long if current_price.as_decimal() > favorable_extreme.as_decimal() => {
+                current_price
+            },
+            Side::Short if current_price.as_decimal() < favorable_extreme.as_decimal() => {
+                current_price
+            },
+            _ => favorable_extreme,
+        }
+    }
+
+    /// Distance from the favorable watermark back to the current stop trigger.
+    fn span_remaining(side: Side, watermark: Price, current_stop: Price) -> Decimal {
+        let distance = match side {
+            Side::Long => watermark.as_decimal() - current_stop.as_decimal(),
+            Side::Short => current_stop.as_decimal() - watermark.as_decimal(),
+        };
+
+        distance.max(Decimal::ZERO)
+    }
+
+    fn create_position_monitor_tick_event(
+        &self,
+        position: &Position,
+        price: Price,
+        current_stop: Price,
+        high_watermark: Price,
+        timestamp: DateTime<Utc>,
+    ) -> Event {
+        Event::PositionMonitorTick {
+            position_id: position.id,
+            symbol: position.symbol.as_pair(),
+            price,
+            current_stop,
+            high_watermark,
+            span_remaining: Self::span_remaining(position.side, high_watermark, current_stop),
+            timestamp,
+        }
+    }
+
+    /// Create decision for exit trigger
+    fn create_exit_decision(
+        &self,
+        position: &Position,
+        trigger_price: Price,
+        stop_price: Price,
+    ) -> EngineDecision {
+        let reason = ExitReason::TrailingStop;
+        let exit_side = position.side.exit_action();
+
+        // Read the live insurance-stop order id (if any) so the market exit can
+        // cancel it first (ADR-0039): a reduce-only stop and a market exit must
+        // never coexist on the exchange.
+        let insurance_stop_id = match &position.state {
+            PositionState::Active { insurance_stop_id, .. } => insurance_stop_id.clone(),
+            _ => None,
+        };
+
+        let mut actions = vec![
+            // 1. Trigger exit event
+            EngineAction::TriggerExit {
+                position_id: position.id,
+                reason,
+                trigger_price,
+                stop_price,
+            },
+        ];
+
+        // 2. Cancel the protective stop first, if one is live.
+        if let Some(order_id) = insurance_stop_id {
+            actions.push(EngineAction::CancelInsuranceStop {
+                position_id: position.id,
+                symbol: position.symbol.clone(),
+                order_id,
+            });
+        }
+
+        actions.extend([
+            // 3. Place exit order
+            EngineAction::PlaceExitOrder {
+                position_id: position.id,
+                cycle_id: None,
+                symbol: position.symbol.clone(),
+                side: exit_side,
+                quantity: position.quantity,
+                reason,
+            },
+            // 4. Emit event
+            EngineAction::EmitEvent(Event::ExitTriggered {
+                position_id: position.id,
+                reason,
+                trigger_price,
+                stop_price,
+                timestamp: Utc::now(),
+            }),
+        ]);
+
+        EngineDecision::with_actions(actions)
+    }
+
+    /// Create decision for trailing stop update
+    #[allow(clippy::too_many_arguments)]
+    fn create_update_stop_decision(
+        &self,
+        position: &Position,
+        previous_stop: Price,
+        new_stop: Price,
+        trigger_price: Price,
+        observed_watermark: Price,
+        tick_timestamp: DateTime<Utc>,
+        rules: Option<&SymbolTradingRules>,
+    ) -> Result<EngineDecision, EngineError> {
+        // Read the live insurance-stop order id (if any) to decide replace vs
+        // place on this trailing advance (ADR-0039).
+        let insurance_stop_id = match &position.state {
+            PositionState::Active { insurance_stop_id, .. } => insurance_stop_id.clone(),
+            _ => None,
+        };
+
+        // Update position state with new trailing stop and favorable extreme
+        let mut updated_position = position.clone();
+        if let PositionState::Active {
+            current_price: _,
+            trailing_stop: _,
+            favorable_extreme: _,
+            extreme_at: _,
+            insurance_stop_id,
+            invalidation_guard_level: _,
+            ..
+        } = updated_position.state
+        {
+            // Monotonicity check: stop only moves in favorable direction
+            // (enforced by caller via is_more_favorable_stop check)
+            //
+            // The invalidation guard is an entry-time constraint and is released
+            // on the FIRST trailing advance (ADR-0042): for a short the
+            // trailing technical stop only moves down, so a permanent guard
+            // would pin the stop at the entry high forever. After release the
+            // effective stop is the trailing technical stop + buffer (ADR-0041),
+            // so it is cleared to None on every advance (a no-op once cleared).
+            updated_position.state = PositionState::Active {
+                current_price: trigger_price,
+                trailing_stop: new_stop,
+                favorable_extreme: trigger_price,
+                extreme_at: Utc::now(),
+                insurance_stop_id,
+                invalidation_guard_level: None,
+                last_emitted_stop: Some(new_stop),
+            };
+            updated_position.updated_at = Utc::now();
+        }
+
+        // Move the protective insurance stop to the new trailing level
+        // (ADR-0039). Replace when a stop is already live; otherwise place
+        // (covers positions opened before this feature, or a prior place that
+        // failed). Idempotency derives from the exchange order id; failures are
+        // tolerated by the executor. The guard is released on the first
+        // trailing advance (ADR-0042), so the plan derives with no guard;
+        // trailing triggers are NOT re-validated against admission bounds
+        // (they may legitimately cross the entry protecting profit).
+        let new_trigger =
+            self.stop_plan(position, new_stop, None, rules).map(|plan| plan.trigger)?;
+        let insurance_action = match insurance_stop_id {
+            Some(previous_order_id) => EngineAction::ReplaceInsuranceStop {
+                position_id: position.id,
+                symbol: position.symbol.clone(),
+                side: position.side.exit_action(),
+                quantity: position.quantity,
+                previous_order_id,
+                new_stop_price: new_trigger,
+            },
+            None => EngineAction::PlaceInsuranceStop {
+                position_id: position.id,
+                symbol: position.symbol.clone(),
+                side: position.side.exit_action(),
+                quantity: position.quantity,
+                stop_price: new_trigger,
+            },
+        };
+
+        let actions = vec![
+            // 1. Update trailing stop (in-memory only; no exchange I/O)
+            EngineAction::UpdateTrailingStop {
+                position_id: position.id,
+                previous_stop,
+                new_stop,
+                trigger_price,
+            },
+            // 2. Move the protective stop to the new level (ADR-0039).
+            insurance_action,
+            // 3. Emit event
+            EngineAction::EmitEvent(Event::TrailingStopUpdated {
+                position_id: position.id,
+                previous_stop,
+                new_stop,
+                trigger_price,
+                timestamp: Utc::now(),
+            }),
+            // 4. Emit per-tick audit evidence with the post-update stop.
+            EngineAction::EmitEvent(self.create_position_monitor_tick_event(
+                position,
+                trigger_price,
+                new_stop,
+                observed_watermark,
+                tick_timestamp,
+            )),
+        ];
+
+        Ok(EngineDecision::with_position(actions, updated_position))
+    }
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
+    use uuid::Uuid;
+
+    use super::*;
+
+    /// Helper to create a test position in Active state
+    fn create_active_position(
+        side: Side,
+        entry_price: Decimal,
+        trailing_stop: Decimal,
+        favorable_extreme: Decimal,
+        tech_distance: Decimal,
+    ) -> Position {
+        let symbol = Symbol::from_pair("BTCUSDT").unwrap();
+        let mut position = Position::new(Uuid::now_v7(), symbol, side);
+
+        // Set entry price
+        position.entry_price = Some(Price::new(entry_price).unwrap());
+
+        // Set tech stop distance
+        let stop_price = if side == Side::Long {
+            entry_price - tech_distance
+        } else {
+            entry_price + tech_distance
+        };
+        position.tech_stop_distance = Some(TechnicalStopDistance::from_entry_and_stop(
+            Price::new(entry_price).unwrap(),
+            Price::new(stop_price).unwrap(),
+        ));
+
+        // Set quantity
+        position.quantity = Quantity::new(dec!(0.1)).unwrap();
+
+        // Set active state
+        position.state = PositionState::Active {
+            current_price: Price::new(entry_price).unwrap(),
+            trailing_stop: Price::new(trailing_stop).unwrap(),
+            favorable_extreme: Price::new(favorable_extreme).unwrap(),
+            extreme_at: Utc::now(),
+            insurance_stop_id: None,
+            invalidation_guard_level: None,
+            last_emitted_stop: None,
+        };
+
+        position
+    }
+
+    fn create_market_data(price: Decimal) -> MarketData {
+        MarketData::new(Symbol::from_pair("BTCUSDT").unwrap(), Price::new(price).unwrap())
+    }
+
+    fn assert_position_monitor_tick(
+        decision: &EngineDecision,
+        expected_price: Decimal,
+        expected_current_stop: Decimal,
+        expected_high_watermark: Decimal,
+        expected_span_remaining: Decimal,
+    ) {
+        let tick = decision
+            .actions
+            .iter()
+            .find_map(|action| {
+                if let EngineAction::EmitEvent(Event::PositionMonitorTick {
+                    symbol,
+                    price,
+                    current_stop,
+                    high_watermark,
+                    span_remaining,
+                    ..
+                }) = action
+                {
+                    Some((symbol, price, current_stop, high_watermark, span_remaining))
+                } else {
+                    None
+                }
+            })
+            .expect("Expected PositionMonitorTick event");
+
+        assert_eq!(tick.0.as_str(), "BTCUSDT");
+        assert_eq!(tick.1.as_decimal(), expected_price);
+        assert_eq!(tick.2.as_decimal(), expected_current_stop);
+        assert_eq!(tick.3.as_decimal(), expected_high_watermark);
+        assert_eq!(*tick.4, expected_span_remaining);
+    }
+
+    fn has_trailing_stop_update_event(decision: &EngineDecision) -> bool {
+        decision.actions.iter().any(|action| {
+            matches!(action, EngineAction::EmitEvent(Event::TrailingStopUpdated { .. }))
+        })
+    }
+
+    fn find_trailing_stop_update(decision: &EngineDecision) -> Option<(Price, Price)> {
+        decision.actions.iter().find_map(|action| {
+            if let EngineAction::UpdateTrailingStop { new_stop, previous_stop, .. } = action {
+                Some((*new_stop, *previous_stop))
+            } else {
+                None
+            }
+        })
+    }
+
+    // =========================================================================
+    // Position Monitor Audit Tests
+    // =========================================================================
+
+    #[test]
+    fn test_position_monitor_tick_emitted_without_stop_move() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        let position =
+            create_active_position(Side::Long, dec!(95000), dec!(93500), dec!(95000), dec!(1500));
+
+        let market = create_market_data(dec!(96000));
+        let decision = engine.process_active_position(&position, &market).unwrap();
+
+        // Issue #192: a new extreme 1,000 above the persisted one (step is
+        // 150 = span / 10) is persisted alongside the tick.
+        assert_eq!(decision.actions.len(), 2);
+        assert_position_monitor_tick(&decision, dec!(96000), dec!(93500), dec!(96000), dec!(2500));
+        assert!(!has_trailing_stop_update_event(&decision));
+        assert_eq!(find_favorable_extreme_advanced(&decision), Some((dec!(95000), dec!(96000))));
+    }
+
+    #[test]
+    fn test_favorable_extreme_advance_is_persisted_only_past_one_step() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+        // Span 1,500 -> persistence step 150.
+        let position =
+            create_active_position(Side::Long, dec!(95000), dec!(93500), dec!(95000), dec!(1500));
+
+        // Below one step: heartbeat only, the watermark stays in memory.
+        let decision = engine
+            .process_active_position(&position, &create_market_data(dec!(95100)))
+            .unwrap();
+        assert_eq!(decision.actions.len(), 1);
+        assert_eq!(find_favorable_extreme_advanced(&decision), None);
+
+        // Adverse move: never an advance.
+        let decision = engine
+            .process_active_position(&position, &create_market_data(dec!(94800)))
+            .unwrap();
+        assert_eq!(find_favorable_extreme_advanced(&decision), None);
+
+        // One full step: persisted, stop untouched.
+        let decision = engine
+            .process_active_position(&position, &create_market_data(dec!(95150)))
+            .unwrap();
+        assert_eq!(decision.actions.len(), 2);
+        assert!(!has_trailing_stop_update_event(&decision));
+        assert_eq!(find_favorable_extreme_advanced(&decision), Some((dec!(95000), dec!(95150))));
+
+        // Shorts mirror the rule.
+        let short =
+            create_active_position(Side::Short, dec!(95000), dec!(96500), dec!(95000), dec!(1500));
+        let decision = engine
+            .process_active_position(&short, &create_market_data(dec!(94840)))
+            .unwrap();
+        assert_eq!(find_favorable_extreme_advanced(&decision), Some((dec!(95000), dec!(94840))));
+    }
+
+    fn find_favorable_extreme_advanced(decision: &EngineDecision) -> Option<(Decimal, Decimal)> {
+        decision.actions.iter().find_map(|action| match action {
+            EngineAction::EmitEvent(Event::FavorableExtremeAdvanced {
+                previous_extreme,
+                favorable_extreme,
+                ..
+            }) => Some((previous_extreme.as_decimal(), favorable_extreme.as_decimal())),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn test_position_monitor_tick_emitted_with_stop_move() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        let position =
+            create_active_position(Side::Long, dec!(95000), dec!(93500), dec!(95000), dec!(1500));
+
+        let market = create_market_data(dec!(96500));
+        let decision = engine.process_active_position(&position, &market).unwrap();
+
+        assert!(find_trailing_stop_update(&decision).is_some());
+        assert!(has_trailing_stop_update_event(&decision));
+        assert_position_monitor_tick(&decision, dec!(96500), dec!(95000), dec!(96500), dec!(1500));
+    }
+
+    // =========================================================================
+    // Long Position Tests
+    // =========================================================================
+
+    #[test]
+    fn test_long_no_action_price_stable() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        // Position: entry $95k, stop $93.5k, distance $1.5k
+        let position = create_active_position(
+            Side::Long,
+            dec!(95000),
+            dec!(93500), // trailing stop
+            dec!(95000), // favorable extreme (entry)
+            dec!(1500),  // tech distance
+        );
+
+        // Price stable at entry
+        let market = create_market_data(dec!(95000));
+        let decision = engine.process_active_position(&position, &market).unwrap();
+
+        assert!(decision.has_actions());
+        assert_eq!(decision.actions.len(), 1);
+        assert_position_monitor_tick(&decision, dec!(95000), dec!(93500), dec!(95000), dec!(1500));
+        assert!(!has_trailing_stop_update_event(&decision));
+    }
+
+    #[test]
+    fn test_long_trailing_stop_no_update_partial_span_emits_monitor_tick() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        // Position: entry $95k, stop $93.5k, distance $1.5k
+        let position = create_active_position(
+            Side::Long,
+            dec!(95000),
+            dec!(93500), // trailing stop
+            dec!(95000), // favorable extreme
+            dec!(1500),  // tech distance
+        );
+
+        // Price moved up to $96k — NOT a full span ($96.5k needed). No stop
+        // update; the watermark advance is persisted (issue #192) with the tick.
+        let market = create_market_data(dec!(96000));
+        let decision = engine.process_active_position(&position, &market).unwrap();
+
+        assert_eq!(decision.actions.len(), 2);
+        assert_position_monitor_tick(&decision, dec!(96000), dec!(93500), dec!(96000), dec!(2500));
+        assert!(!has_trailing_stop_update_event(&decision));
+        assert_eq!(find_favorable_extreme_advanced(&decision), Some((dec!(95000), dec!(96000))));
+    }
+
+    #[test]
+    fn test_long_trailing_stop_update_full_span_emits_monitor_tick_and_update() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        // Position: entry $95k, stop $93.5k, distance $1.5k
+        let position = create_active_position(
+            Side::Long,
+            dec!(95000),
+            dec!(93500), // trailing stop
+            dec!(95000), // favorable extreme
+            dec!(1500),  // tech distance
+        );
+
+        // Price moved up to $96.5k — exactly 1 full span above entry. Update!
+        let market = create_market_data(dec!(96500));
+        let decision = engine.process_active_position(&position, &market).unwrap();
+
+        assert!(decision.has_actions());
+        // UpdateTrailingStop + PlaceInsuranceStop (no live stop: ADR-0039) +
+        // TrailingStopUpdated event + PositionMonitorTick = 4 actions.
+        assert_eq!(decision.actions.len(), 4);
+        assert!(decision
+            .actions
+            .iter()
+            .any(|a| matches!(a, EngineAction::PlaceInsuranceStop { .. })));
+
+        let (new_stop, previous_stop) =
+            find_trailing_stop_update(&decision).expect("Expected UpdateTrailingStop action");
+        assert_eq!(new_stop.as_decimal(), dec!(95000)); // breakeven
+        assert_eq!(previous_stop.as_decimal(), dec!(93500));
+        assert!(has_trailing_stop_update_event(&decision));
+        assert_position_monitor_tick(&decision, dec!(96500), dec!(95000), dec!(96500), dec!(1500));
+    }
+
+    #[test]
+    fn test_long_trailing_stop_no_update_price_below_extreme() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        // Position already made a high at $96.5k (1 full span), stop moved to $95k
+        let position = create_active_position(
+            Side::Long,
+            dec!(95000),
+            dec!(95000), // trailing stop (1 span completed: breakeven)
+            dec!(96500), // favorable extreme (1 span above entry)
+            dec!(1500),  // tech distance
+        );
+
+        // Price pulled back to $95.5k (still above stop, below extreme)
+        let market = create_market_data(dec!(95500));
+        let decision = engine.process_active_position(&position, &market).unwrap();
+
+        // No update - price is below favorable extreme
+        assert_eq!(decision.actions.len(), 1);
+        assert_position_monitor_tick(&decision, dec!(95500), dec!(95000), dec!(96500), dec!(1500));
+        assert!(!has_trailing_stop_update_event(&decision));
+    }
+
+    #[test]
+    fn test_long_exit_triggered_stop_hit() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        let position = create_active_position(
+            Side::Long,
+            dec!(95000),
+            dec!(94500), // trailing stop
+            dec!(96000), // favorable extreme
+            dec!(1500),  // tech distance
+        );
+
+        // Price dropped to stop level
+        let market = create_market_data(dec!(94500));
+        let decision = engine.process_active_position(&position, &market).unwrap();
+
+        assert!(decision.has_actions());
+
+        // Check for TriggerExit action
+        let has_exit = decision.actions.iter().any(|a| {
+            matches!(a, EngineAction::TriggerExit { reason, .. } if *reason == ExitReason::TrailingStop)
+        });
+        assert!(has_exit, "Should have TriggerExit action");
+
+        // Check for PlaceExitOrder action
+        let has_order = decision.actions.iter().any(|a| {
+            matches!(a, EngineAction::PlaceExitOrder { side, .. } if *side == robson_domain::OrderSide::Sell)
+        });
+        assert!(has_order, "Should have PlaceExitOrder with Sell side");
+    }
+
+    #[test]
+    fn test_long_exit_triggered_price_below_stop() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        let position = create_active_position(
+            Side::Long,
+            dec!(95000),
+            dec!(94500), // trailing stop
+            dec!(96000), // favorable extreme
+            dec!(1500),  // tech distance
+        );
+
+        // Price crashed below stop (gap down scenario)
+        let market = create_market_data(dec!(94000));
+        let decision = engine.process_active_position(&position, &market).unwrap();
+
+        assert!(decision.has_actions());
+        let has_exit =
+            decision.actions.iter().any(|a| matches!(a, EngineAction::TriggerExit { .. }));
+        assert!(has_exit);
+    }
+
+    // =========================================================================
+    // Short Position Tests
+    // =========================================================================
+
+    #[test]
+    fn test_short_no_action_price_stable() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        // Short position: entry $95k, stop $96.5k, distance $1.5k
+        let position = create_active_position(
+            Side::Short,
+            dec!(95000),
+            dec!(96500), // trailing stop (above entry for short)
+            dec!(95000), // favorable extreme (entry)
+            dec!(1500),  // tech distance
+        );
+
+        let market = create_market_data(dec!(95000));
+        let decision = engine.process_active_position(&position, &market).unwrap();
+
+        assert!(decision.has_actions());
+        assert_eq!(decision.actions.len(), 1);
+        assert_position_monitor_tick(&decision, dec!(95000), dec!(96500), dec!(95000), dec!(1500));
+        assert!(!has_trailing_stop_update_event(&decision));
+    }
+
+    #[test]
+    fn test_short_trailing_stop_no_update_partial_span() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        let position = create_active_position(
+            Side::Short,
+            dec!(95000),
+            dec!(96500), // trailing stop
+            dec!(95000), // favorable extreme
+            dec!(1500),  // tech distance
+        );
+
+        // Price moved down to $94,000 — NOT a full span ($93,500 needed). No
+        // stop update; the watermark advance is persisted (issue #192).
+        let market = create_market_data(dec!(94000));
+        let decision = engine.process_active_position(&position, &market).unwrap();
+        assert_eq!(decision.actions.len(), 2);
+        assert_position_monitor_tick(&decision, dec!(94000), dec!(96500), dec!(94000), dec!(2500));
+        assert!(!has_trailing_stop_update_event(&decision));
+        assert_eq!(find_favorable_extreme_advanced(&decision), Some((dec!(95000), dec!(94000))));
+    }
+
+    #[test]
+    fn test_short_trailing_stop_update_full_span() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        let position = create_active_position(
+            Side::Short,
+            dec!(95000),
+            dec!(96500), // trailing stop
+            dec!(95000), // favorable extreme
+            dec!(1500),  // tech distance
+        );
+
+        // Price moved down to $93,500 — exactly 1 full span below entry. Update!
+        let market = create_market_data(dec!(93500));
+        let decision = engine.process_active_position(&position, &market).unwrap();
+
+        assert!(decision.has_actions());
+
+        let (new_stop, previous_stop) =
+            find_trailing_stop_update(&decision).expect("Expected UpdateTrailingStop action");
+        assert_eq!(new_stop.as_decimal(), dec!(95000)); // breakeven
+        assert_eq!(previous_stop.as_decimal(), dec!(96500));
+        assert_position_monitor_tick(&decision, dec!(93500), dec!(95000), dec!(93500), dec!(1500));
+    }
+
+    #[test]
+    fn test_short_exit_triggered_stop_hit() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        let position = create_active_position(
+            Side::Short,
+            dec!(95000),
+            dec!(95500), // trailing stop (tightened from gains)
+            dec!(94000), // favorable extreme (made money)
+            dec!(1500),  // tech distance
+        );
+
+        // Price rose to stop level
+        let market = create_market_data(dec!(95500));
+        let decision = engine.process_active_position(&position, &market).unwrap();
+
+        assert!(decision.has_actions());
+
+        // Check for PlaceExitOrder with Buy side (closing short)
+        let has_order = decision.actions.iter().any(|a| {
+            matches!(a, EngineAction::PlaceExitOrder { side, .. } if *side == robson_domain::OrderSide::Buy)
+        });
+        assert!(has_order, "Should have PlaceExitOrder with Buy side for short exit");
+    }
+
+    // =========================================================================
+    // Error Cases
+    // =========================================================================
+
+    #[test]
+    fn test_error_position_not_active() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        // Create armed position (not active)
+        let position =
+            Position::new(Uuid::now_v7(), Symbol::from_pair("BTCUSDT").unwrap(), Side::Long);
+
+        let market = create_market_data(dec!(95000));
+        let result = engine.process_active_position(&position, &market);
+
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            EngineError::InvalidPositionState { expected, actual } => {
+                assert_eq!(expected, "active");
+                assert_eq!(actual, "armed");
+            },
+            _ => panic!("Expected InvalidPositionState error"),
+        }
+    }
+
+    #[test]
+    fn test_error_symbol_mismatch() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        let position =
+            create_active_position(Side::Long, dec!(95000), dec!(93500), dec!(95000), dec!(1500));
+
+        // Market data for different symbol
+        let market =
+            MarketData::new(Symbol::from_pair("ETHUSDT").unwrap(), Price::new(dec!(3000)).unwrap());
+
+        let result = engine.process_active_position(&position, &market);
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), EngineError::InvalidMarketData(_)));
+    }
+
+    // =========================================================================
+    // Edge Cases
+    // =========================================================================
+
+    #[test]
+    fn test_long_multiple_updates_sequence() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        // Simulate price moving up in steps
+        let mut current_stop = dec!(93500);
+        let mut favorable_extreme = dec!(95000);
+
+        for new_price in [dec!(96000), dec!(97000), dec!(98000)] {
+            let position = create_active_position(
+                Side::Long,
+                dec!(95000),
+                current_stop,
+                favorable_extreme,
+                dec!(1500),
+            );
+
+            let market = create_market_data(new_price);
+            let decision = engine.process_active_position(&position, &market).unwrap();
+
+            if let Some((new_stop, _previous_stop)) = find_trailing_stop_update(&decision) {
+                // Update for next iteration
+                current_stop = new_stop.as_decimal();
+                favorable_extreme = new_price;
+            }
+        }
+
+        // After three moves up ($95k -> $96k -> $97k -> $98k)
+        // Stop should be at $98k - $1.5k = $96.5k
+        assert_eq!(current_stop, dec!(96500));
+    }
+
+    #[test]
+    fn test_exit_takes_priority_over_update() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        // Edge case: price gaps through both update and exit levels
+        // This shouldn't happen in practice, but let's ensure exit takes priority
+        let position = create_active_position(
+            Side::Long,
+            dec!(95000),
+            dec!(94000), // trailing stop
+            dec!(95000), // favorable extreme
+            dec!(1500),  // tech distance
+        );
+
+        // Price crashed below stop
+        let market = create_market_data(dec!(93000));
+        let decision = engine.process_active_position(&position, &market).unwrap();
+
+        // Should exit, not update
+        let has_exit =
+            decision.actions.iter().any(|a| matches!(a, EngineAction::TriggerExit { .. }));
+        assert!(has_exit, "Exit should take priority");
+    }
+
+    // =========================================================================
+    // Entry Logic Tests
+    // =========================================================================
+
+    /// Helper to create an armed position for entry tests
+    fn create_armed_position(side: Side) -> Position {
+        let symbol = Symbol::from_pair("BTCUSDT").unwrap();
+        Position::new(Uuid::now_v7(), symbol, side)
+    }
+
+    /// Helper to create a detector signal
+    fn create_detector_signal(
+        position: &Position,
+        entry_price: Decimal,
+        stop_loss: Decimal,
+    ) -> DetectorSignal {
+        DetectorSignal::new(
+            position.id,
+            position.symbol.clone(),
+            position.side,
+            Price::new(entry_price).unwrap(),
+            Price::new(stop_loss).unwrap(),
+        )
+    }
+
+    #[test]
+    fn test_decide_entry_long_success() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        let position = create_armed_position(Side::Long);
+        let signal = create_detector_signal(&position, dec!(95000), dec!(93500));
+
+        let decision = engine.decide_entry(&position, &signal, None).unwrap();
+
+        // Should have 3 actions: EmitEvent(EntrySignalReceived) +
+        // EmitEvent(EntryOrderRequested) + PlaceEntryOrder
+        assert_eq!(decision.actions.len(), 3);
+
+        // Check PlaceEntryOrder action
+        let has_entry_order = decision.actions.iter().any(|a| {
+            matches!(a, EngineAction::PlaceEntryOrder { side: robson_domain::OrderSide::Buy, .. })
+        });
+        assert!(has_entry_order, "Should have PlaceEntryOrder with Buy side");
+
+        // Position must NOT transition to Entering — stays Armed until exchange ack
+        assert!(
+            decision.updated_position.is_none(),
+            "decide_entry must not return updated_position"
+        );
+
+        // Verify client_order_id == signal_id.to_string()
+        let client_order_id = decision.actions.iter().find_map(|a| match a {
+            EngineAction::PlaceEntryOrder { client_order_id, .. } => Some(client_order_id.clone()),
+            _ => None,
+        });
+        assert_eq!(client_order_id, Some(signal.signal_id.to_string()));
+
+        // Verify position sizing (Golden Rule) via PlaceEntryOrder quantity
+        let quantity = decision
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                EngineAction::PlaceEntryOrder { quantity, .. } => Some(*quantity),
+                _ => None,
+            })
+            .unwrap();
+        // Adverse-fill costing (issue #154): trigger 93500 (zero buffer),
+        // gap 10 bps below it, fees on entry and on the adverse fill.
+        let adverse = dec!(93500) - dec!(93.5);
+        let per_unit = (dec!(95000) - adverse) + dec!(0.0005) * (dec!(95000) + adverse);
+        let expected_size = (dec!(100) / per_unit)
+            .round_dp_with_strategy(12, rust_decimal::RoundingStrategy::ToZero);
+        assert_eq!(quantity.as_decimal(), expected_size);
+    }
+
+    #[test]
+    fn test_decide_entry_short_success() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        let position = create_armed_position(Side::Short);
+        // For short: stop is above entry
+        let signal = create_detector_signal(&position, dec!(95000), dec!(96500));
+
+        let decision = engine.decide_entry(&position, &signal, None).unwrap();
+
+        // Check PlaceEntryOrder has Sell side (short entry)
+        let has_entry_order = decision.actions.iter().any(|a| {
+            matches!(a, EngineAction::PlaceEntryOrder { side: robson_domain::OrderSide::Sell, .. })
+        });
+        assert!(has_entry_order, "Should have PlaceEntryOrder with Sell side for short");
+    }
+
+    #[test]
+    fn test_decide_entry_rejects_non_armed() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        // Create an Active position (not Armed)
+        let position =
+            create_active_position(Side::Long, dec!(95000), dec!(93500), dec!(95000), dec!(1500));
+
+        let signal = DetectorSignal::new(
+            position.id,
+            position.symbol.clone(),
+            position.side,
+            Price::new(dec!(95000)).unwrap(),
+            Price::new(dec!(93500)).unwrap(),
+        );
+
+        let result = engine.decide_entry(&position, &signal, None);
+
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            EngineError::InvalidPositionState { expected, actual } => {
+                assert_eq!(expected, "armed");
+                assert_eq!(actual, "active");
+            },
+            _ => panic!("Expected InvalidPositionState error"),
+        }
+    }
+
+    #[test]
+    fn test_decide_entry_rejects_signal_mismatch() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        let position = create_armed_position(Side::Long);
+
+        // Create signal with different position_id
+        let signal = DetectorSignal::new(
+            Uuid::now_v7(), // Different position ID!
+            position.symbol.clone(),
+            position.side,
+            Price::new(dec!(95000)).unwrap(),
+            Price::new(dec!(93500)).unwrap(),
+        );
+
+        let result = engine.decide_entry(&position, &signal, None);
+
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), EngineError::DomainError(_)));
+    }
+
+    #[test]
+    fn test_decide_entry_validates_tech_stop() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        let position = create_armed_position(Side::Long);
+
+        // Create signal with stop too wide (>10%)
+        let signal = create_detector_signal(&position, dec!(100), dec!(80)); // 20% distance
+
+        let result = engine.decide_entry(&position, &signal, None);
+
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), EngineError::DomainError(_)));
+    }
+
+    #[test]
+    fn test_process_entry_fill_long() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        // Create a position manually in Entering state (simulating post-ack)
+        let mut position = create_armed_position(Side::Long);
+        let signal = create_detector_signal(&position, dec!(95000), dec!(93500));
+        let entry_order_id = uuid::Uuid::now_v7();
+        position.tech_stop_distance =
+            Some(TechnicalStopDistance::from_entry_and_stop(signal.entry_price, signal.stop_loss));
+        position.entry_price = Some(signal.entry_price);
+        position.quantity = Quantity::new(dec!(0.0666666666666666666666666667)).unwrap();
+        position.state = PositionState::Entering {
+            entry_order_id,
+            expected_entry: signal.entry_price,
+            signal_id: signal.signal_id,
+        };
+        let entering_position = position;
+
+        // Now process the fill
+        let fill_price = Price::new(dec!(95100)).unwrap(); // Slightly higher than expected
+        let filled_quantity = Quantity::new(dec!(0.0666666666666666666666666667)).unwrap();
+
+        let fill_decision = engine
+            .process_entry_fill(
+                &entering_position,
+                fill_price,
+                filled_quantity,
+                rust_decimal::Decimal::ZERO,
+                Utc::now(),
+                None,
+                None,
+            )
+            .unwrap();
+
+        // Check updated position is Active
+        let active_position = fill_decision.updated_position.expect("Should have updated position");
+        match &active_position.state {
+            PositionState::Active {
+                current_price,
+                trailing_stop,
+                favorable_extreme,
+                ..
+            } => {
+                assert_eq!(current_price.as_decimal(), dec!(95100));
+                assert_eq!(favorable_extreme.as_decimal(), dec!(95100));
+                // v3: initial trailing stop = the technical stop itself (no spans completed)
+                assert_eq!(trailing_stop.as_decimal(), dec!(93500));
+            },
+            other => panic!("Expected Active state, got {:?}", other.name()),
+        }
+    }
+
+    #[test]
+    fn test_process_entry_fill_short() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        // Create a short position manually in Entering state (simulating post-ack)
+        let mut position = create_armed_position(Side::Short);
+        let signal = create_detector_signal(&position, dec!(95000), dec!(96500));
+        let entry_order_id = uuid::Uuid::now_v7();
+        position.tech_stop_distance =
+            Some(TechnicalStopDistance::from_entry_and_stop(signal.entry_price, signal.stop_loss));
+        position.entry_price = Some(signal.entry_price);
+        position.quantity = Quantity::new(dec!(0.0666666666666666666666666667)).unwrap();
+        position.state = PositionState::Entering {
+            entry_order_id,
+            expected_entry: signal.entry_price,
+            signal_id: signal.signal_id,
+        };
+        let entering_position = position;
+
+        // Process the fill
+        let fill_price = Price::new(dec!(94900)).unwrap(); // Slightly lower (favorable for short)
+        let filled_quantity = Quantity::new(dec!(0.0666666666666666666666666667)).unwrap();
+
+        let fill_decision = engine
+            .process_entry_fill(
+                &entering_position,
+                fill_price,
+                filled_quantity,
+                rust_decimal::Decimal::ZERO,
+                Utc::now(),
+                None,
+                None,
+            )
+            .unwrap();
+
+        // Check trailing stop for short
+        let active_position = fill_decision.updated_position.expect("Should have updated position");
+        match &active_position.state {
+            PositionState::Active { trailing_stop, favorable_extreme, .. } => {
+                assert_eq!(favorable_extreme.as_decimal(), dec!(94900));
+                // v3: initial trailing stop = the technical stop itself (no spans completed)
+                assert_eq!(trailing_stop.as_decimal(), dec!(96500));
+            },
+            other => panic!("Expected Active state, got {:?}", other.name()),
+        }
+    }
+
+    #[test]
+    fn test_process_entry_fill_rejects_non_entering() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        // Use an Armed position (not Entering)
+        let position = create_armed_position(Side::Long);
+
+        let fill_price = Price::new(dec!(95000)).unwrap();
+        let filled_quantity = Quantity::new(dec!(0.1)).unwrap();
+
+        let result = engine.process_entry_fill(
+            &position,
+            fill_price,
+            filled_quantity,
+            rust_decimal::Decimal::ZERO,
+            Utc::now(),
+            None,
+            None,
+        );
+
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            EngineError::InvalidPositionState { expected, actual } => {
+                assert_eq!(expected, "entering");
+                assert_eq!(actual, "armed");
+            },
+            _ => panic!("Expected InvalidPositionState error"),
+        }
+    }
+
+    #[test]
+    fn test_full_entry_to_exit_flow() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        // 1. Armed position
+        let position = create_armed_position(Side::Long);
+        assert!(position.can_enter());
+        assert!(!position.can_exit());
+
+        // 2. Detector fires signal — engine emits actions but does NOT transition
+        let signal = create_detector_signal(&position, dec!(95000), dec!(93500));
+        let entry_decision = engine.decide_entry(&position, &signal, None).unwrap();
+        // Position stays Armed (no updated_position)
+        assert!(entry_decision.updated_position.is_none());
+
+        // 3. Simulate entering state (would be set by EntryOrderAccepted in runtime)
+        let mut entering_position = position.clone();
+        let entry_order_id = uuid::Uuid::now_v7();
+        entering_position.tech_stop_distance =
+            Some(TechnicalStopDistance::from_entry_and_stop(signal.entry_price, signal.stop_loss));
+        entering_position.entry_price = Some(signal.entry_price);
+        entering_position.quantity = entry_decision
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                EngineAction::PlaceEntryOrder { quantity, .. } => Some(*quantity),
+                _ => None,
+            })
+            .unwrap();
+        entering_position.state = PositionState::Entering {
+            entry_order_id,
+            expected_entry: signal.entry_price,
+            signal_id: signal.signal_id,
+        };
+        assert!(matches!(entering_position.state, PositionState::Entering { .. }));
+
+        // 3. Entry fill received
+        let fill_price = Price::new(dec!(95000)).unwrap();
+        let filled_quantity = entering_position.quantity;
+        let fill_decision = engine
+            .process_entry_fill(
+                &entering_position,
+                fill_price,
+                filled_quantity,
+                rust_decimal::Decimal::ZERO,
+                Utc::now(),
+                None,
+                None,
+            )
+            .unwrap();
+        let active_position = fill_decision.updated_position.unwrap();
+
+        // Position is now Active
+        assert!(active_position.can_exit());
+        assert!(!active_position.can_enter());
+
+        // 4. Price moves up to $96,500 (1 full span), trailing stop updates to $95,000
+        let market_up = create_market_data(dec!(96500));
+        let update_decision = engine.process_active_position(&active_position, &market_up).unwrap();
+        assert!(update_decision.has_actions());
+
+        // 5. Simulate price hitting trailing stop (exit)
+        // After 1 full span completed, trailing stop is at $95,000 (breakeven)
+        let mut position_after_update = active_position.clone();
+        position_after_update.state = PositionState::Active {
+            current_price: Price::new(dec!(96500)).unwrap(),
+            trailing_stop: Price::new(dec!(95000)).unwrap(),
+            favorable_extreme: Price::new(dec!(96500)).unwrap(),
+            extreme_at: Utc::now(),
+            insurance_stop_id: None,
+            invalidation_guard_level: None,
+            last_emitted_stop: Some(Price::new(dec!(95000)).unwrap()),
+        };
+
+        // Price drops to trailing stop ($95,000)
+        let market_exit = create_market_data(dec!(95000));
+        let exit_decision =
+            engine.process_active_position(&position_after_update, &market_exit).unwrap();
+
+        // Should trigger exit
+        let has_exit = exit_decision
+            .actions
+            .iter()
+            .any(|a| matches!(a, EngineAction::TriggerExit { .. }));
+        assert!(has_exit, "Should trigger exit when trailing stop is hit");
+    }
+
+    // =========================================================================
+    // Idempotency Tests
+    // =========================================================================
+
+    #[test]
+    fn test_idempotent_trailing_stop_update_same_tick() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        // Position: entry $95k, stop moved to $95k (1 span completed at $96.5k)
+        let position = create_active_position(
+            Side::Long,
+            dec!(95000),
+            dec!(95000), // trailing stop (1 span completed: breakeven)
+            dec!(96500), // favorable extreme (1 full span above entry)
+            dec!(1500),  // tech distance
+        );
+
+        // Create position with last_emitted_stop set
+        let mut position_with_emitted = position.clone();
+        if let PositionState::Active {
+            current_price,
+            trailing_stop,
+            favorable_extreme,
+            extreme_at,
+            insurance_stop_id,
+            ..
+        } = position_with_emitted.state
+        {
+            position_with_emitted.state = PositionState::Active {
+                current_price,
+                trailing_stop,
+                favorable_extreme,
+                extreme_at,
+                insurance_stop_id,
+                invalidation_guard_level: None,
+                last_emitted_stop: Some(Price::new(dec!(95000)).unwrap()), // Already emitted
+            };
+        }
+
+        // Process same price again ($96.5k - same as favorable extreme)
+        // This should NOT trigger a new trailing stop update (idempotency)
+        let market = create_market_data(dec!(96500));
+        let decision = engine.process_active_position(&position_with_emitted, &market).unwrap();
+
+        assert_eq!(decision.actions.len(), 1);
+        assert_position_monitor_tick(&decision, dec!(96500), dec!(95000), dec!(96500), dec!(1500));
+        assert!(
+            !has_trailing_stop_update_event(&decision),
+            "Should not emit duplicate trailing stop update"
+        );
+    }
+
+    #[test]
+    fn test_idempotent_trailing_stop_update_repeated_same_price() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        // Position: entry $95k, stop at $95k (1 span completed at $96.5k)
+        let position = create_active_position(
+            Side::Long,
+            dec!(95000),
+            dec!(95000), // trailing stop (1 span completed)
+            dec!(96500), // favorable extreme (1 full span above entry)
+            dec!(1500),  // tech distance
+        );
+
+        // Create position with last_emitted_stop set to current trailing stop
+        let mut position_with_emitted = position.clone();
+        if let PositionState::Active {
+            current_price,
+            trailing_stop,
+            favorable_extreme,
+            extreme_at,
+            insurance_stop_id,
+            ..
+        } = position_with_emitted.state
+        {
+            position_with_emitted.state = PositionState::Active {
+                current_price,
+                trailing_stop,
+                favorable_extreme,
+                extreme_at,
+                insurance_stop_id,
+                invalidation_guard_level: None,
+                last_emitted_stop: Some(Price::new(dec!(95000)).unwrap()), // Already emitted
+            };
+        }
+
+        // Process same price multiple times (simulating duplicate ticks)
+        let market = create_market_data(dec!(95500)); // Price below extreme, no update
+        let decision1 = engine.process_active_position(&position_with_emitted, &market).unwrap();
+        let decision2 = engine.process_active_position(&position_with_emitted, &market).unwrap();
+        let decision3 = engine.process_active_position(&position_with_emitted, &market).unwrap();
+
+        // None should trigger stop updates, but every active tick is audited.
+        for decision in [&decision1, &decision2, &decision3] {
+            assert_eq!(decision.actions.len(), 1);
+            assert_position_monitor_tick(
+                decision,
+                dec!(95500),
+                dec!(95000),
+                dec!(96500),
+                dec!(1500),
+            );
+            assert!(!has_trailing_stop_update_event(decision));
+        }
+    }
+
+    // =========================================================================
+    // ADR-0039 Insurance Stop Emission Tests
+    // =========================================================================
+
+    /// Set a live insurance-stop order id on an active position (ADR-0039).
+    fn with_insurance_stop(mut position: Position, order_id: &str) -> Position {
+        if let PositionState::Active { insurance_stop_id, .. } = &mut position.state {
+            *insurance_stop_id = Some(order_id.to_string());
+        }
+        position
+    }
+
+    /// Build a position in Entering state for entry-fill tests.
+    fn create_entering_position(side: Side, entry_price: Decimal, stop_price: Decimal) -> Position {
+        let symbol = Symbol::from_pair("BTCUSDT").unwrap();
+        let mut position = Position::new(Uuid::now_v7(), symbol, side);
+        position.entry_price = Some(Price::new(entry_price).unwrap());
+        position.tech_stop_distance = Some(TechnicalStopDistance::from_entry_and_stop(
+            Price::new(entry_price).unwrap(),
+            Price::new(stop_price).unwrap(),
+        ));
+        position.quantity = Quantity::new(dec!(0.1)).unwrap();
+        position.state = PositionState::Entering {
+            entry_order_id: Uuid::now_v7(),
+            expected_entry: Price::new(entry_price).unwrap(),
+            signal_id: Uuid::now_v7(),
+        };
+        position
+    }
+
+    #[test]
+    fn test_entry_fill_decision_contains_place_insurance_stop() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        // Entry 95k, technical stop 93.5k → initial trailing stop is 93.5k.
+        let position = create_entering_position(Side::Long, dec!(95000), dec!(93500));
+
+        let decision = engine
+            .process_entry_fill(
+                &position,
+                Price::new(dec!(95000)).unwrap(),
+                Quantity::new(dec!(0.1)).unwrap(),
+                dec!(0.001),
+                Utc::now(),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let place = decision.actions.iter().find_map(|a| match a {
+            EngineAction::PlaceInsuranceStop { side, quantity, stop_price, .. } => {
+                Some((*side, *quantity, *stop_price))
+            },
+            _ => None,
+        });
+        let (side, quantity, stop_price) =
+            place.expect("entry-fill decision must contain PlaceInsuranceStop");
+
+        // Long → exit side Sell; stop is the initial technical stop (not a pct
+        // of entry); quantity is the filled quantity.
+        assert_eq!(side, robson_domain::OrderSide::Sell);
+        assert_eq!(quantity.as_decimal(), dec!(0.1));
+        assert_eq!(stop_price.as_decimal(), dec!(93500));
+    }
+
+    #[test]
+    fn test_trailing_stop_update_emits_replace_when_insurance_present() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        // Active Long with a live insurance stop; price advances one full span.
+        let position = with_insurance_stop(
+            create_active_position(Side::Long, dec!(95000), dec!(93500), dec!(95000), dec!(1500)),
+            "INS-1",
+        );
+        let market = create_market_data(dec!(96500));
+
+        let decision = engine.process_active_position(&position, &market).unwrap();
+
+        let replace = decision.actions.iter().find_map(|a| match a {
+            EngineAction::ReplaceInsuranceStop { previous_order_id, new_stop_price, .. } => {
+                Some((previous_order_id.clone(), *new_stop_price))
+            },
+            _ => None,
+        });
+        let (previous_order_id, new_stop_price) =
+            replace.expect("trailing update with live insurance must ReplaceInsuranceStop");
+
+        assert_eq!(previous_order_id, "INS-1");
+        // After one full span, the stop advances from 93.5k to 95k (breakeven).
+        assert_eq!(new_stop_price.as_decimal(), dec!(95000));
+
+        // Must NOT also emit a Place when replacing.
+        let has_place = decision
+            .actions
+            .iter()
+            .any(|a| matches!(a, EngineAction::PlaceInsuranceStop { .. }));
+        assert!(!has_place, "must not place when an insurance stop is live");
+    }
+
+    #[test]
+    fn test_trailing_stop_update_emits_place_when_insurance_absent() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        // Active Long with NO live insurance stop (pre-feature position).
+        let position =
+            create_active_position(Side::Long, dec!(95000), dec!(93500), dec!(95000), dec!(1500));
+        let market = create_market_data(dec!(96500));
+
+        let decision = engine.process_active_position(&position, &market).unwrap();
+
+        let place = decision.actions.iter().find_map(|a| match a {
+            EngineAction::PlaceInsuranceStop { stop_price, .. } => Some(*stop_price),
+            _ => None,
+        });
+        let stop_price = place.expect("trailing update without insurance must PlaceInsuranceStop");
+        assert_eq!(stop_price.as_decimal(), dec!(95000));
+
+        let has_replace = decision
+            .actions
+            .iter()
+            .any(|a| matches!(a, EngineAction::ReplaceInsuranceStop { .. }));
+        assert!(!has_replace, "must not replace when no insurance stop is live");
+    }
+
+    #[test]
+    fn test_exit_decision_cancels_insurance_before_exit_when_present() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        // Active Long with a live insurance stop; price falls to the stop.
+        let position = with_insurance_stop(
+            create_active_position(Side::Long, dec!(95000), dec!(93500), dec!(95000), dec!(1500)),
+            "INS-1",
+        );
+        let market = create_market_data(dec!(93500));
+
+        let decision = engine.process_active_position(&position, &market).unwrap();
+
+        let cancel_idx = decision
+            .actions
+            .iter()
+            .position(|a| matches!(a, EngineAction::CancelInsuranceStop { order_id, .. } if order_id == "INS-1"))
+            .expect("exit decision must CancelInsuranceStop when a stop is live");
+        let exit_idx = decision
+            .actions
+            .iter()
+            .position(|a| matches!(a, EngineAction::PlaceExitOrder { .. }))
+            .expect("exit decision must PlaceExitOrder");
+
+        assert!(
+            cancel_idx < exit_idx,
+            "CancelInsuranceStop must precede PlaceExitOrder so a reduce-only stop and a market exit never coexist"
+        );
+    }
+
+    #[test]
+    fn test_exit_waits_for_executable_stop_with_buffer() {
+        // 10 bps buffer: soft exit must NOT fire exactly at the technical
+        // stop; it fires once price crosses the executable stop beyond it.
+        let config = RiskConfig::new(dec!(10000)).unwrap().with_stop_buffer(dec!(10)).unwrap();
+        let engine = Engine::new(config);
+
+        // LONG: technical stop 93500 → executable 93406.50 (93.50 below)
+        let position =
+            create_active_position(Side::Long, dec!(95000), dec!(93500), dec!(95000), dec!(1500));
+        let at_technical = engine
+            .process_active_position(&position, &create_market_data(dec!(93500)))
+            .unwrap();
+        assert!(
+            !at_technical
+                .actions
+                .iter()
+                .any(|a| matches!(a, EngineAction::TriggerExit { .. })),
+            "price at the technical stop must not trigger with a buffer configured"
+        );
+        let at_executable = engine
+            .process_active_position(&position, &create_market_data(dec!(93406.50)))
+            .unwrap();
+        assert!(
+            at_executable
+                .actions
+                .iter()
+                .any(|a| matches!(a, EngineAction::TriggerExit { .. })),
+            "price at the executable stop must trigger the exit"
+        );
+
+        // SHORT: technical stop 96500 → executable 96596.50 (96.50 above)
+        let position =
+            create_active_position(Side::Short, dec!(95000), dec!(96500), dec!(95000), dec!(1500));
+        let at_technical = engine
+            .process_active_position(&position, &create_market_data(dec!(96500)))
+            .unwrap();
+        assert!(!at_technical
+            .actions
+            .iter()
+            .any(|a| matches!(a, EngineAction::TriggerExit { .. })));
+        let at_executable = engine
+            .process_active_position(&position, &create_market_data(dec!(96596.50)))
+            .unwrap();
+        assert!(at_executable
+            .actions
+            .iter()
+            .any(|a| matches!(a, EngineAction::TriggerExit { .. })));
+    }
+
+    #[test]
+    fn test_insurance_actions_carry_executable_stop() {
+        // The exchange-side order must be placed at the executable price
+        // while events keep the technical stop.
+        let config = RiskConfig::new(dec!(10000)).unwrap().with_stop_buffer(dec!(10)).unwrap();
+        let engine = Engine::new(config);
+
+        let mut position =
+            Position::new(Uuid::now_v7(), Symbol::from_pair("BTCUSDT").unwrap(), Side::Long);
+        position.tech_stop_distance = Some(TechnicalStopDistance::from_entry_and_stop(
+            Price::new(dec!(95000)).unwrap(),
+            Price::new(dec!(93500)).unwrap(),
+        ));
+        position.state = PositionState::Entering {
+            entry_order_id: Uuid::now_v7(),
+            expected_entry: Price::new(dec!(95000)).unwrap(),
+            signal_id: Uuid::now_v7(),
+        };
+
+        let decision = engine
+            .process_entry_fill(
+                &position,
+                Price::new(dec!(95000)).unwrap(),
+                Quantity::new(dec!(0.06)).unwrap(),
+                dec!(0.5),
+                Utc::now(),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let insurance_price = decision
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                EngineAction::PlaceInsuranceStop { stop_price, .. } => Some(*stop_price),
+                _ => None,
+            })
+            .expect("entry fill must place the insurance stop");
+        // Executable: 93500 − 10 bps (93.50) = 93406.50
+        assert_eq!(insurance_price.as_decimal(), dec!(93406.50000));
+
+        let event_stop = decision
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                EngineAction::EmitEvent(Event::EntryFilled { initial_stop, .. }) => {
+                    Some(*initial_stop)
+                },
+                _ => None,
+            })
+            .expect("entry fill must emit EntryFilled");
+        // The event keeps the TECHNICAL stop as the conceptual reference.
+        assert_eq!(event_stop.as_decimal(), dec!(93500));
+    }
+
+    #[test]
+    fn test_exit_decision_no_cancel_when_insurance_absent() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        // Active Long with NO live insurance stop; price falls to the stop.
+        let position =
+            create_active_position(Side::Long, dec!(95000), dec!(93500), dec!(95000), dec!(1500));
+        let market = create_market_data(dec!(93500));
+
+        let decision = engine.process_active_position(&position, &market).unwrap();
+
+        let has_cancel = decision
+            .actions
+            .iter()
+            .any(|a| matches!(a, EngineAction::CancelInsuranceStop { .. }));
+        assert!(!has_cancel, "must not cancel when no insurance stop is live");
+
+        assert!(decision
+            .actions
+            .iter()
+            .any(|a| matches!(a, EngineAction::PlaceExitOrder { .. })));
+    }
+
+    // ADR-0042 Invalidation Guard Tests
+
+    /// Build a technical-stop audit carrying an optional invalidation guard.
+    fn analysis_audit_with_guard(
+        stop_price: Price,
+        guard: Option<Price>,
+    ) -> robson_domain::TechnicalStopAnalysisAudit {
+        robson_domain::TechnicalStopAnalysisAudit {
+            stop_price,
+            raw_technical_stop: guard.map(|_| stop_price),
+            invalidation_guard_level: guard,
+            effective_stop_basis: None,
+            method: robson_domain::TechnicalStopMethodSnapshot::SwingPoint { level_n: 2 },
+            confidence: robson_domain::TechnicalStopConfidenceSnapshot::High,
+            detected_levels: vec![],
+            config: robson_domain::TechnicalStopConfigSnapshot {
+                min_candles: 100,
+                swing_lookback: 2,
+                support_level_n: 2,
+                level_tolerance: dec!(0.005),
+                atr_period: 14,
+                atr_multiplier: dec!(1.5),
+                min_stop_distance_pct: dec!(0.001),
+                max_stop_distance_pct: dec!(0.10),
+            },
+            stop_anchor: None,
+            stop_quality: None,
+            configured_level_n: None,
+            selected_level_n: None,
+            skipped_levels: vec![],
+            selection_rule: None,
+            cluster_representative: None,
+        }
+    }
+
+    /// Detector signal with a technical-stop audit carrying an invalidation
+    /// guard level.
+    fn create_detector_signal_with_guard(
+        position: &Position,
+        entry_price: Decimal,
+        stop_loss: Decimal,
+        guard: Option<Decimal>,
+    ) -> DetectorSignal {
+        let stop = Price::new(stop_loss).unwrap();
+        let audit = analysis_audit_with_guard(stop, guard.map(|g| Price::new(g).unwrap()));
+        create_detector_signal(position, entry_price, stop_loss).with_technical_stop_analysis(audit)
+    }
+
+    /// Stamp an entry-time invalidation guard onto an Active position.
+    fn with_invalidation_guard(mut position: Position, guard: Decimal) -> Position {
+        if let PositionState::Active { invalidation_guard_level, .. } = &mut position.state {
+            *invalidation_guard_level = Some(Price::new(guard).unwrap());
+        }
+        position
+    }
+
+    #[test]
+    fn test_decide_entry_sizes_with_effective_guard_distance() {
+        // Guard (recent low for Long) clamps the effective stop BELOW the
+        // technical stop, widening the sized distance.
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        let position = create_armed_position(Side::Long);
+        // technical stop 93500 (distance 1500); guard 92500 clamps the
+        // effective base to 92500 (distance 2500).
+        let signal = create_detector_signal_with_guard(
+            &position,
+            dec!(95000),
+            dec!(93500),
+            Some(dec!(92500)),
+        );
+
+        let decision = engine.decide_entry(&position, &signal, None).unwrap();
+        let quantity = decision
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                EngineAction::PlaceEntryOrder { quantity, .. } => Some(*quantity),
+                _ => None,
+            })
+            .unwrap();
+
+        // Sized for the GUARDED trigger (92500), not the technical (93500):
+        // adverse fill = 92500 - 92.5 (gap 10 bps), fees on entry + adverse.
+        let adverse = dec!(92500) - dec!(92.5);
+        let per_unit = (dec!(95000) - adverse) + dec!(0.0005) * (dec!(95000) + adverse);
+        let expected = (dec!(100) / per_unit)
+            .round_dp_with_strategy(12, rust_decimal::RoundingStrategy::ToZero);
+        assert_eq!(quantity.as_decimal(), expected);
+        // Strictly smaller than the unguarded sizing (trigger 93500).
+        let unguarded_adverse = dec!(93500) - dec!(93.5);
+        let unguarded_per_unit =
+            (dec!(95000) - unguarded_adverse) + dec!(0.0005) * (dec!(95000) + unguarded_adverse);
+        assert!(quantity.as_decimal() < dec!(100) / unguarded_per_unit);
+    }
+
+    #[test]
+    fn test_decide_entry_rejects_when_guard_widens_past_cap() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        let position = create_armed_position(Side::Long);
+        // technical stop 95 (5% distance, valid); guard 80 clamps the effective
+        // base to 80 (20% distance > 10% cap) → rejected (guard too wide).
+        let signal =
+            create_detector_signal_with_guard(&position, dec!(100), dec!(95), Some(dec!(80)));
+
+        let result = engine.decide_entry(&position, &signal, None);
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), EngineError::DomainError(_)));
+    }
+
+    #[test]
+    fn test_process_entry_fill_carries_invalidation_guard() {
+        let config = RiskConfig::new(dec!(10000)).unwrap().with_stop_buffer(dec!(10)).unwrap();
+        let engine = Engine::new(config);
+
+        let mut position = create_armed_position(Side::Long);
+        let signal = create_detector_signal_with_guard(
+            &position,
+            dec!(95000),
+            dec!(93500),
+            Some(dec!(92500)),
+        );
+        position.tech_stop_distance =
+            Some(TechnicalStopDistance::from_entry_and_stop(signal.entry_price, signal.stop_loss));
+        position.entry_price = Some(signal.entry_price);
+        position.state = PositionState::Entering {
+            entry_order_id: Uuid::now_v7(),
+            expected_entry: signal.entry_price,
+            signal_id: signal.signal_id,
+        };
+
+        let guard = Price::new(dec!(92500)).unwrap();
+        let decision = engine
+            .process_entry_fill(
+                &position,
+                Price::new(dec!(95000)).unwrap(),
+                Quantity::new(dec!(0.05)).unwrap(),
+                dec!(0),
+                Utc::now(),
+                None,
+                Some(guard),
+            )
+            .unwrap();
+
+        // Active state carries the guard.
+        let active = decision.updated_position.expect("updated position");
+        match active.state {
+            PositionState::Active { invalidation_guard_level, .. } => {
+                assert_eq!(invalidation_guard_level, Some(guard));
+            },
+            other => panic!("Expected Active, got {:?}", other.name()),
+        }
+
+        // EntryFilled event carries the guard.
+        let event_guard = decision.actions.iter().find_map(|a| match a {
+            EngineAction::EmitEvent(Event::EntryFilled { invalidation_guard_level, .. }) => {
+                *invalidation_guard_level
+            },
+            _ => None,
+        });
+        assert_eq!(event_guard, Some(guard));
+
+        // Insurance stop is placed at the guard-clamped executable level
+        // (base = min(93500, 92500) = 92500), below the unguarded technical
+        // executable (93406.5).
+        let insurance_price = decision
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                EngineAction::PlaceInsuranceStop { stop_price, .. } => Some(*stop_price),
+                _ => None,
+            })
+            .expect("insurance stop");
+        let expected_insurance = robson_domain::value_objects::effective_stop_price_with_guard(
+            Side::Long,
+            Price::new(dec!(93500)).unwrap(),
+            dec!(10),
+            Some(guard),
+        );
+        assert_eq!(insurance_price, expected_insurance);
+        assert!(insurance_price.as_decimal() < dec!(93406.5));
+    }
+
+    #[test]
+    fn test_should_exit_uses_guard_clamped_executable_stop() {
+        // Long, trailing (technical) stop 93500, guard 93000 clamps the
+        // effective base to 93000. With a 10 bps buffer the executable stop is
+        // 93000 - 93 = 92907, BELOW the technical stop. A price at 93000 (which
+        // WOULD exit under the unguarded technical stop) must NOT exit while
+        // the guard is active.
+        let config = RiskConfig::new(dec!(10000)).unwrap().with_stop_buffer(dec!(10)).unwrap();
+        let engine = Engine::new(config);
+
+        let position = with_invalidation_guard(
+            create_active_position(Side::Long, dec!(95000), dec!(93500), dec!(95000), dec!(1500)),
+            dec!(93000),
+        );
+
+        let no_exit = engine
+            .process_active_position(&position, &create_market_data(dec!(93000)))
+            .unwrap();
+        assert!(
+            !no_exit.actions.iter().any(|a| matches!(a, EngineAction::TriggerExit { .. })),
+            "price above the guarded executable stop must not trigger"
+        );
+
+        let exit = engine
+            .process_active_position(&position, &create_market_data(dec!(92907)))
+            .unwrap();
+        assert!(
+            exit.actions.iter().any(|a| matches!(a, EngineAction::TriggerExit { .. })),
+            "price at the guarded executable stop must trigger"
+        );
+    }
+
+    #[test]
+    fn test_first_trailing_advance_releases_invalidation_guard() {
+        let config = RiskConfig::new(dec!(10000)).unwrap();
+        let engine = Engine::new(config);
+
+        // Active Long with an active guard; price advances one full span.
+        let position = with_invalidation_guard(
+            create_active_position(Side::Long, dec!(95000), dec!(93500), dec!(95000), dec!(1500)),
+            dec!(93000),
+        );
+        // 96500 = entry + 1 span → trailing stop advances to 95000 (breakeven).
+        let decision = engine
+            .process_active_position(&position, &create_market_data(dec!(96500)))
+            .unwrap();
+
+        let updated = decision.updated_position.expect("trailing advance updates position");
+        match updated.state {
+            PositionState::Active {
+                invalidation_guard_level, trailing_stop, ..
+            } => {
+                assert_eq!(trailing_stop.as_decimal(), dec!(95000)); // advanced to breakeven
+                assert_eq!(
+                    invalidation_guard_level, None,
+                    "first trailing advance releases the guard"
+                );
+            },
+            other => panic!("Expected Active, got {:?}", other.name()),
+        }
+    }
+}

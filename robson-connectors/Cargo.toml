@@ -1,0 +1,39 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "robson-connectors"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Test harness only: lets a local fake venue stand in for Binance.
+crash-points = ["robson-exec/crash-points"]
+
+[dependencies]
+robson-domain = { path = "../robson-domain" }
+robson-exec = { path = "../robson-exec" }
+rust_decimal = { workspace = true }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { workspace = true }
+tokio-tungstenite = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+futures-util = "0.3"
+chrono = { workspace = true }
+# Binance API authentication
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.21"
+hex = "0.4"
+
+[dev-dependencies]
+anyhow = { workspace = true }
+rust_decimal_macros = { workspace = true }
+tokio = { workspace = true }
+# Conformance run S: the spot adapter against the fake spot venue.
+robson-testkit = { path = "../robson-testkit" }

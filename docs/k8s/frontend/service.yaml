@@ -1,0 +1,15 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+apiVersion: v1
+kind: Service
+metadata:
+  name: robson-frontend-v2
+  namespace: <NAMESPACE>  # adjust
+  labels:
+    app: robson-frontend-v2
+spec:
+  type: ClusterIP
+  ports:
+    - port: 80
+      targetPort: 8080
+  selector:
+    app: robson-frontend-v2

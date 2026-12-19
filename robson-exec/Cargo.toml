@@ -1,0 +1,36 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "robson-exec"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[features]
+default = []
+n5-native = ["robson-store/postgres"]
+# Test harness only (ADR-0056 step 7): `compile_error!` under a release build.
+crash-points = []
+
+[dependencies]
+robson-domain = { path = "../robson-domain" }
+robson-engine = { path = "../robson-engine" }
+robson-store = { path = "../robson-store" }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+rust_decimal = { workspace = true }
+chrono = { workspace = true }
+num-bigint = "=0.4.8"
+sha2 = "=0.10.9"
+libc = "=0.2.191"
+
+[dev-dependencies]
+anyhow = { workspace = true }
+rust_decimal_macros = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
+proptest = "1"

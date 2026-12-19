@@ -1,0 +1,23 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "robson-engine"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+robson-domain = { path = "../robson-domain" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rust_decimal = { workspace = true }
+rust_decimal_macros = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+proptest = "1"
+rust_decimal_macros = { workspace = true }
